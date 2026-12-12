@@ -1,6 +1,6 @@
 [package]
 name = "rustdb-studio"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 description = "跨平台数据库 GUI 工具，基于 CPUI 构建"

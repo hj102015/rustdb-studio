@@ -5,45 +5,89 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  CARGO_TERM_COLOR: always
+  # 产物兼容的最低 glibc 版本，与银河麒麟 V10 SP1 / RHEL 8 / Ubuntu 20.04 等系统一致。
+  MIN_GLIBC: "2.28"
+
 jobs:
   linux-x64:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: "0.14.1"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - run: bash scripts/build-deb.sh
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild
+      - name: Build (glibc >= ${{ env.MIN_GLIBC }})
+        run: cargo zigbuild --release --target x86_64-unknown-linux-gnu.${MIN_GLIBC}
+      - name: Verify glibc requirement
+        run: |
+          BIN=target/x86_64-unknown-linux-gnu/release/rustdb-studio
+          max=$(objdump -T "$BIN" | grep GLIBC_ | grep -v ' w ' | grep -oP 'GLIBC_\K[0-9]+\.[0-9]+' | sort -Vu | tail -1 || true)
+          echo "最高强符号 GLIBC 版本：${max}"
+          if [ "$(printf '%s\n' "${max:-0}" "$MIN_GLIBC" | sort -V | tail -1)" = "${max:-0}" ] && [ "${max:-0}" != "$MIN_GLIBC" ]; then
+            echo "::error::产物要求 GLIBC ${max}，高于目标 ${MIN_GLIBC}"
+            exit 1
+          fi
+      - name: Package deb
+        env:
+          BIN: target/x86_64-unknown-linux-gnu/release/rustdb-studio
+        run: bash scripts/build-deb.sh
       - uses: actions/upload-artifact@v4
         with:
           name: rustdb-studio-linux-x64
           path: |
-            target/release/rustdb-studio
+            target/x86_64-unknown-linux-gnu/release/rustdb-studio
             dist/*.deb
 
   linux-arm64:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+      - name: Install zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: "0.14.1"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - run: bash scripts/build-deb.sh
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild
+      - name: Build (glibc >= ${{ env.MIN_GLIBC }})
+        run: cargo zigbuild --release --target aarch64-unknown-linux-gnu.${MIN_GLIBC}
+      - name: Verify glibc requirement
+        run: |
+          BIN=target/aarch64-unknown-linux-gnu/release/rustdb-studio
+          max=$(objdump -T "$BIN" | grep GLIBC_ | grep -v ' w ' | grep -oP 'GLIBC_\K[0-9]+\.[0-9]+' | sort -Vu | tail -1 || true)
+          echo "最高强符号 GLIBC 版本：${max}"
+          if [ "$(printf '%s\n' "${max:-0}" "$MIN_GLIBC" | sort -V | tail -1)" = "${max:-0}" ] && [ "${max:-0}" != "$MIN_GLIBC" ]; then
+            echo "::error::产物要求 GLIBC ${max}，高于目标 ${MIN_GLIBC}"
+            exit 1
+          fi
+      - name: Package deb
+        env:
+          BIN: target/aarch64-unknown-linux-gnu/release/rustdb-studio
+          DEB_ARCH: arm64
+        run: bash scripts/build-deb.sh
       - uses: actions/upload-artifact@v4
         with:
           name: rustdb-studio-linux-arm64
           path: |
-            target/release/rustdb-studio
+            target/aarch64-unknown-linux-gnu/release/rustdb-studio
             dist/*.deb
 
   windows:

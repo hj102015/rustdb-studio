@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 APP=rustdb-studio
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 ARCH=${DEB_ARCH:-$(dpkg --print-architecture)}
-BIN=target/release/$APP
+BIN=${BIN:-target/release/$APP}
 
 if [ ! -x "$BIN" ]; then
     echo "未找到 $BIN，请先运行 cargo build --release" >&2
