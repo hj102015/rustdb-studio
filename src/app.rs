@@ -1,6 +1,6 @@
 //! 应用状态与行为。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use cpui::{App, Appearance, Ui, Waker};
 
@@ -8,6 +8,22 @@ use crate::db::{self, Event, Request, Worker};
 use crate::model::*;
 use crate::storage::{self, Settings};
 use crate::ui;
+
+/// 项目主页，设置菜单里的 GitHub 入口。
+const PROJECT_URL: &str = "https://github.com/hj102015/rustdb-studio";
+
+fn open_project_page() {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program)
+        .arg(PROJECT_URL)
+        .spawn();
+}
 
 /// 一条连接在界面侧的完整状态。
 pub struct ConnState {
@@ -94,11 +110,17 @@ pub struct ConnDialog {
     pub editing: Option<u64>,
     pub draft: ConnectionConfig,
     pub error: Option<String>,
+    /// 正在测试连接。
+    pub testing: bool,
+    /// 最近一次测试的结果：true 成功。
+    pub test_result: Option<(bool, String)>,
 }
 
 /// 应用根状态。
 pub struct Studio {
     pub connections: Vec<ConnState>,
+    /// 连接目录，按 parent 组成多层级。
+    pub groups: Vec<ConnGroup>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<u64>,
     pub selected: Option<NodeKey>,
@@ -111,20 +133,75 @@ pub struct Studio {
     pub dialog: ConnDialog,
     pub confirm: Option<Confirm>,
     pub row_editor: Option<RowEditor>,
+    /// 正在行内编辑的那一行。
+    pub row_edit: Option<RowEdit>,
+    /// SQL 编辑器的补全弹层。
+    pub completion: Option<Completion>,
+    /// 补全写回文本后，下一帧要主动重绘一次。
+    pub completion_kick: bool,
     pub designer: Option<TableDesigner>,
     pub column_editor: Option<ColumnEditor>,
     pub rename: Option<RenameTable>,
+    /// 新建 / 重命名目录的对话框。
+    pub group_edit: Option<GroupDraft>,
     pub ddl: Option<DdlView>,
     /// 事件里不方便直接打开的对话框，在下一帧渲染时打开。
     pub pending_dialog: Option<&'static str>,
     pub status: String,
     pub history: Vec<HistoryEntry>,
     pub history_open: bool,
-    pub export_target: Option<u64>,
+    pub export_target: Option<(u64, ExportFormat)>,
+    /// 等待选择文件的导入标签页。
+    pub import_target: Option<u64>,
+    /// 批量执行任务的进度。
+    pub transfers: Vec<Transfer>,
+    pub transfer_open: bool,
+    /// 跨连接复制表的对话框。
+    pub copy: Option<CopyDialog>,
+    /// SQL 库。
+    pub sql_folders: Vec<SqlFolder>,
+    pub sql_snippets: Vec<SqlSnippet>,
+    pub sql_library_open: bool,
+    pub sql_draft: Option<SqlDraft>,
+    /// 「数据库状态与详情」对话框。
+    pub server_info: Option<ServerInfoView>,
+    /// 左侧栏当前页，默认显示对象树。
+    pub sidebar_tab: SidebarTab,
+    /// 导出连接时勾选哪些连接。
+    pub conn_export: Option<ConnExportDraft>,
+    /// 正在等待选择导出 / 导入的文件。
+    pub conn_export_target: bool,
+    pub conn_import_target: bool,
+    /// 「新建数据库」对话框。
+    pub create_db: Option<CreateDbDraft>,
     pub appearance: Appearance,
     next_conn: u64,
+    next_group: u64,
     next_tab: u64,
     next_request: u64,
+    next_transfer: u64,
+    next_sql: u64,
+    /// 定时保存会话，避免每敲一个字就写磁盘。
+    last_persist: std::time::Instant,
+    last_signature: String,
+    /// 复制任务：拿到源表数据后往目标连接写入。
+    copy_jobs: Vec<CopyJob>,
+    /// 依次执行的表结构语句。
+    ddl_queue: VecDeque<(u64, String, Option<String>, Option<String>)>,
+    /// 上一条表结构语句还在执行。
+    ddl_busy: bool,
+    /// 「测试连接」用的临时连接，收到结果后丢弃。
+    test_conn: Option<Worker>,
+}
+
+/// 跨连接复制中等待写入的目标。
+pub struct CopyJob {
+    pub id: u64,
+    pub target: u64,
+    pub schema: String,
+    pub table: String,
+    pub create: Option<String>,
+    pub columns: Vec<ColumnInfo>,
 }
 
 impl Studio {
@@ -136,43 +213,115 @@ impl Studio {
             next_conn = next_conn.max(cfg.id + 1);
             connections.push(ConnState::new(cfg));
         }
+        let mut next_group = 1;
+        for group in &settings.groups {
+            next_group = next_group.max(group.id + 1);
+        }
+        let mut next_sql = 1;
+        for folder in &settings.sql_folders {
+            next_sql = next_sql.max(folder.id + 1);
+        }
+        for snippet in &settings.sql_snippets {
+            next_sql = next_sql.max(snippet.id + 1);
+        }
+        let mut next_tab = 1;
+        let mut tabs = Vec::new();
+        for saved in settings.session.tabs {
+            let id = saved.id.max(1);
+            next_tab = next_tab.max(id + 1);
+            let mut tab = match (saved.kind, saved.conn, saved.object.clone()) {
+                (TabKind::Table, Some(conn), Some((schema, table))) => {
+                    Tab::new_table(id, conn, schema, table)
+                }
+                _ => Tab::new_query(id, saved.title.clone(), saved.conn),
+            };
+            tab.title = saved.title;
+            tab.sql = saved.sql;
+            tab.filter = saved.filter;
+            tabs.push(tab);
+        }
+        let active_tab = settings
+            .session
+            .active
+            .filter(|id| tabs.iter().any(|tab| tab.id == *id));
+        let appearance = match settings.session.dark {
+            Some(true) => Appearance::Dark,
+            Some(false) => Appearance::Light,
+            None => Appearance::System,
+        };
         Studio {
             connections,
-            tabs: Vec::new(),
-            active_tab: None,
+            groups: settings.groups,
+            tabs,
+            active_tab,
             selected: None,
-            expanded: BTreeSet::new(),
+            expanded: settings.session.expanded.into_iter().collect(),
             filter: String::new(),
             sidebar_width: 272.0,
             inspector_width: 296.0,
-            show_inspector: true,
+            show_inspector: settings.session.show_inspector.unwrap_or(true),
             editor_height: 260.0,
             dialog: ConnDialog {
                 editing: None,
                 draft: ConnectionConfig::new(0),
                 error: None,
+                testing: false,
+                test_result: None,
             },
             confirm: None,
             row_editor: None,
+            row_edit: None,
+            completion: None,
+            completion_kick: false,
             designer: None,
             column_editor: None,
             rename: None,
+            group_edit: None,
             ddl: None,
             pending_dialog: None,
             status: String::from("就绪"),
-            history: Vec::new(),
+            history: settings.session.history,
             history_open: false,
             export_target: None,
-            appearance: Appearance::System,
+            import_target: None,
+            transfers: Vec::new(),
+            transfer_open: false,
+            copy: None,
+            sql_folders: settings.sql_folders,
+            sql_snippets: settings.sql_snippets,
+            sql_library_open: true,
+            sql_draft: None,
+            server_info: None,
+            sidebar_tab: SidebarTab::Objects,
+            conn_export: None,
+            conn_export_target: false,
+            conn_import_target: false,
+            create_db: None,
+            appearance,
             next_conn,
-            next_tab: 1,
+            next_group,
+            next_tab,
             next_request: 1,
+            next_transfer: 1,
+            next_sql,
+            last_persist: std::time::Instant::now(),
+            last_signature: String::new(),
+            ddl_queue: VecDeque::new(),
+            ddl_busy: false,
+            test_conn: None,
+            copy_jobs: Vec::new(),
         }
     }
 
     fn alloc_conn(&mut self) -> u64 {
         let id = self.next_conn;
         self.next_conn += 1;
+        id
+    }
+
+    fn alloc_group(&mut self) -> u64 {
+        let id = self.next_group;
+        self.next_group += 1;
         id
     }
 
@@ -188,13 +337,133 @@ impl Studio {
         id
     }
 
+    /// 连接是否开启只读。
+    pub fn conn_read_only(&self, conn_id: Option<u64>) -> bool {
+        conn_id
+            .and_then(|id| self.connections.iter().find(|c| c.cfg.id == id))
+            .is_some_and(|c| c.cfg.read_only)
+    }
+
     fn persist(&mut self) {
         let settings = Settings {
             connections: self.connections.iter().map(|c| c.cfg.clone()).collect(),
+            groups: self.groups.clone(),
+            sql_folders: self.sql_folders.clone(),
+            sql_snippets: self.sql_snippets.clone(),
+            session: self.session_snapshot(),
         };
         if let Err(message) = storage::save(&settings) {
             self.status = message;
         }
+    }
+
+    fn session_snapshot(&self) -> storage::Session {
+        storage::Session {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| SessionTab {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    kind: tab.kind,
+                    conn: tab.conn,
+                    sql: tab.sql.clone(),
+                    object: tab.object.clone(),
+                    filter: tab.filter.clone(),
+                })
+                .collect(),
+            active: self.active_tab,
+            expanded: self.expanded.iter().cloned().collect(),
+            history: self.history.iter().take(200).cloned().collect(),
+            dark: match self.appearance {
+                Appearance::Dark => Some(true),
+                Appearance::Light => Some(false),
+                Appearance::System => None,
+            },
+            show_inspector: Some(self.show_inspector),
+        }
+    }
+
+    /// 标签页 / 历史 / 展开状态变化后延迟写盘，避免每输入一个字就落盘。
+    pub fn auto_persist(&mut self) {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_persist).as_secs() < 2 {
+            return;
+        }
+        let signature = format!(
+            "{:?}",
+            (
+                self.tabs
+                    .iter()
+                    .map(|tab| (tab.id, tab.title.as_str(), tab.sql.as_str(), tab.filter.as_str()))
+                    .collect::<Vec<_>>(),
+                self.active_tab,
+                self.expanded.iter().collect::<Vec<_>>(),
+                self.history.len(),
+                self.sql_snippets.len(),
+                self.sql_folders.len(),
+                self.show_inspector,
+                self.appearance,
+            )
+        );
+        if signature == self.last_signature {
+            return;
+        }
+        self.last_signature = signature;
+        self.last_persist = now;
+        self.persist();
+    }
+
+    /// 把 SQL 草稿写入 SQL 库。
+    fn save_sql_draft(&mut self) -> bool {
+        let Some(draft) = self.sql_draft.clone() else {
+            return false;
+        };
+        let name = draft.name.trim().to_string();
+        if name.is_empty() {
+            if let Some(state) = &mut self.sql_draft {
+                state.error = Some(String::from("名称不能为空"));
+            }
+            return false;
+        }
+        if draft.folder_only {
+            if self
+                .sql_folders
+                .iter()
+                .any(|folder| folder.name == name && folder.parent == draft.folder)
+            {
+                if let Some(state) = &mut self.sql_draft {
+                    state.error = Some(String::from("同名文件夹已存在"));
+                }
+                return false;
+            }
+            let id = self.next_sql;
+            self.next_sql += 1;
+            self.sql_folders.push(SqlFolder {
+                id,
+                name,
+                parent: draft.folder,
+            });
+        } else if let Some(id) = draft.id {
+            if let Some(snippet) = self.sql_snippets.iter_mut().find(|item| item.id == id) {
+                snippet.name = name;
+                snippet.sql = draft.sql;
+                snippet.folder = draft.folder;
+            }
+        } else {
+            let id = self.next_sql;
+            self.next_sql += 1;
+            self.sql_snippets.push(SqlSnippet {
+                id,
+                name,
+                sql: draft.sql,
+                folder: draft.folder,
+            });
+        }
+        self.sql_draft = None;
+        self.persist();
+        self.status = String::from("已保存到 SQL 库");
+        true
     }
 
     // ---------------------------------------------------------------- 连接
@@ -217,6 +486,7 @@ impl Studio {
     }
 
     fn disconnect(&mut self, id: u64) {
+        self.ddl_queue.retain(|(conn, ..)| *conn != id);
         let mut name = String::new();
         if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
             name = conn.cfg.name.clone();
@@ -244,7 +514,7 @@ impl Studio {
         if self
             .selected
             .as_ref()
-            .is_some_and(|node| node.connection() == id)
+            .is_some_and(|node| node.connection() == Some(id))
         {
             self.selected = None;
         }
@@ -254,9 +524,498 @@ impl Studio {
         {
             self.active_tab = self.tabs.last().map(|t| t.id);
         }
-        self.expanded.retain(|node| node.connection() != id);
+        self.expanded.retain(|node| node.connection() != Some(id));
         self.persist();
         self.status = String::from("连接已删除");
+    }
+
+    // ---------------------------------------------------------------- 目录
+
+    fn new_group(&mut self, parent: Option<u64>) {
+        self.group_edit = Some(GroupDraft {
+            id: None,
+            parent,
+            name: String::from("新建目录"),
+            error: None,
+        });
+    }
+
+    fn rename_group(&mut self, id: u64) {
+        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
+            return;
+        };
+        self.group_edit = Some(GroupDraft {
+            id: Some(id),
+            parent: group.parent,
+            name: group.name.clone(),
+            error: None,
+        });
+    }
+
+    fn save_group(&mut self) {
+        let Some(draft) = self.group_edit.clone() else {
+            return;
+        };
+        let name = draft.name.trim().to_string();
+        if name.is_empty() {
+            if let Some(edit) = &mut self.group_edit {
+                edit.error = Some(String::from("请填写目录名称"));
+            }
+            return;
+        }
+        if self.groups.iter().any(|group| {
+            group.parent == draft.parent && group.name == name && Some(group.id) != draft.id
+        }) {
+            if let Some(edit) = &mut self.group_edit {
+                edit.error = Some(String::from("同一层级已存在同名目录"));
+            }
+            return;
+        }
+        match draft.id {
+            Some(id) => {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.name = name;
+                }
+            }
+            None => {
+                let id = self.alloc_group();
+                self.groups.push(ConnGroup {
+                    id,
+                    name,
+                    parent: draft.parent,
+                });
+                self.expanded.insert(NodeKey::Group(id));
+            }
+        }
+        self.group_edit = None;
+        self.status = String::from("目录已保存");
+        self.persist();
+    }
+
+    fn delete_group(&mut self, id: u64) {
+        let Some(group) = self.groups.iter().find(|g| g.id == id).cloned() else {
+            return;
+        };
+        // 子目录和连接上移到被删目录的父级，避免数据丢失。
+        for child in &mut self.groups {
+            if child.parent == Some(id) {
+                child.parent = group.parent;
+            }
+        }
+        self.groups.retain(|g| g.id != id);
+        for conn in &mut self.connections {
+            if conn.cfg.group == Some(id) {
+                conn.cfg.group = group.parent;
+            }
+        }
+        self.expanded.remove(&NodeKey::Group(id));
+        if self.selected == Some(NodeKey::Group(id)) {
+            self.selected = None;
+        }
+        self.persist();
+        self.status = format!("目录「{}」已删除", group.name);
+    }
+
+    /// 把连接移到某个目录或根目录。
+    fn move_connection(&mut self, conn_id: u64, group: Option<u64>) {
+        if let Some(group) = group
+            && !self.groups.iter().any(|item| item.id == group)
+        {
+            return;
+        }
+        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+            return;
+        };
+        if conn.cfg.group == group {
+            return;
+        }
+        conn.cfg.group = group;
+        let name = conn.cfg.name.clone();
+        if let Some(group) = group {
+            self.expanded.insert(NodeKey::Group(group));
+        }
+        self.persist();
+        let place = group
+            .and_then(|id| self.groups.iter().find(|item| item.id == id))
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| String::from("根目录"));
+        self.status = format!("已把「{name}」移动到{place}");
+    }
+
+    /// 把连接拖到另一条连接的前面 / 后面，同时落到目标所在的目录。
+    fn reorder_connection(&mut self, conn_id: u64, target_id: u64, after: bool) {
+        if conn_id == target_id {
+            return;
+        }
+        let Some(target_group) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == target_id)
+            .map(|c| c.cfg.group)
+        else {
+            return;
+        };
+        let Some(from) = self
+            .connections
+            .iter()
+            .position(|c| c.cfg.id == conn_id)
+        else {
+            return;
+        };
+        let mut conn = self.connections.remove(from);
+        conn.cfg.group = target_group;
+        let Some(target) = self
+            .connections
+            .iter()
+            .position(|c| c.cfg.id == target_id)
+        else {
+            self.connections.push(conn);
+            self.persist();
+            return;
+        };
+        self.connections
+            .insert(if after { target + 1 } else { target }, conn);
+        if let Some(group) = target_group {
+            self.expanded.insert(NodeKey::Group(group));
+        }
+        self.persist();
+        self.status = String::from("连接顺序已更新");
+    }
+
+    /// 在同目录内上移 / 下移一位。
+    fn move_connection_step(&mut self, conn_id: u64, up: bool) {
+        let Some(index) = self
+            .connections
+            .iter()
+            .position(|c| c.cfg.id == conn_id)
+        else {
+            return;
+        };
+        let group = self.connections[index].cfg.group;
+        let neighbor = if up {
+            (0..index)
+                .rev()
+                .find(|i| self.connections[*i].cfg.group == group)
+        } else {
+            (index + 1..self.connections.len())
+                .find(|i| self.connections[*i].cfg.group == group)
+        };
+        let Some(neighbor) = neighbor else {
+            self.status = String::from(if up {
+                "已经是第一个连接"
+            } else {
+                "已经是最后一个连接"
+            });
+            return;
+        };
+        self.connections.swap(index, neighbor);
+        self.persist();
+        self.status = String::from("连接顺序已更新");
+    }
+
+    /// 复制一条连接，保留全部配置，名称加「副本」。
+    fn duplicate_connection(&mut self, conn_id: u64) {
+        let Some(source) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.clone())
+        else {
+            return;
+        };
+        let mut cfg = source;
+        cfg.id = self.alloc_conn();
+        cfg.name = format!("{} 副本", cfg.name);
+        let name = cfg.name.clone();
+        let group = cfg.group;
+        self.connections.push(ConnState::new(cfg));
+        if let Some(group) = group {
+            self.expanded.insert(NodeKey::Group(group));
+        }
+        self.persist();
+        self.status = format!("已复制连接「{name}」");
+    }
+
+    fn set_create_db_error(&mut self, message: &str) {
+        if let Some(draft) = &mut self.create_db {
+            draft.error = Some(message.to_string());
+        }
+    }
+
+    /// 新建数据库：文件型数据库新建一条指向新文件的连接，服务端执行 CREATE DATABASE。
+    fn create_database(&mut self, waker: Waker) {
+        let Some(draft) = self.create_db.clone() else {
+            return;
+        };
+        let Some(conn) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == draft.conn)
+            .map(|c| (c.cfg.kind, c.cfg.group, c.status.is_ready(), c.cfg.read_only))
+        else {
+            return;
+        };
+        let (kind, group, ready, read_only) = conn;
+        let name = draft.name.trim().to_string();
+        if kind.is_file() {
+            let path = draft.file.trim().to_string();
+            if path.is_empty() {
+                self.set_create_db_error("请选择新数据库文件保存的位置");
+                return;
+            }
+            let id = self.alloc_conn();
+            let mut cfg = ConnectionConfig::new(id);
+            cfg.kind = kind;
+            cfg.name = if name.is_empty() {
+                std::path::Path::new(&path)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_else(|| String::from("新建数据库"))
+            } else {
+                name
+            };
+            cfg.database = path.clone();
+            cfg.group = group;
+            let new_name = cfg.name.clone();
+            self.connections.push(ConnState::new(cfg));
+            self.create_db = None;
+            self.persist();
+            self.connect(id, waker);
+            self.status = format!("已创建数据库「{new_name}」");
+            return;
+        }
+        if !ready {
+            self.set_create_db_error("请先连接该数据库");
+            return;
+        }
+        if read_only {
+            self.set_create_db_error("只读连接不能新建数据库");
+            return;
+        }
+        if name.is_empty() {
+            self.set_create_db_error("请填写数据库名称");
+            return;
+        }
+        if name
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '[' | ']' | ';'))
+        {
+            self.set_create_db_error("数据库名称不能包含空格或引号");
+            return;
+        }
+        let quoted = db::quote_ident(kind, &name);
+        let sql = match kind.driver() {
+            DbDriver::MySql => format!("CREATE DATABASE {quoted} DEFAULT CHARACTER SET utf8mb4"),
+            DbDriver::Postgres | DbDriver::ClickHouse => format!("CREATE DATABASE {quoted}"),
+            DbDriver::SqlServer => format!("CREATE DATABASE {quoted}"),
+            _ => {
+                self.set_create_db_error("该数据库不支持新建数据库");
+                return;
+            }
+        };
+        self.create_db = None;
+        self.run_ddl(draft.conn, sql, None, None);
+        self.status = format!("正在创建数据库「{name}」…");
+    }
+
+    // ---------------------------------------------------------------- 连接导入 / 导出
+
+    /// 导出选中的连接为 JSON 文件。
+    pub fn export_connections(&mut self, path: &std::path::Path) {
+        self.conn_export_target = false;
+        let Some(draft) = self.conn_export.take() else {
+            return;
+        };
+        let chosen: Vec<u64> = draft
+            .selected
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(id, _)| *id)
+            .collect();
+        if chosen.is_empty() {
+            self.conn_export = Some(draft);
+            self.conn_export_target = false;
+            if let Some(draft) = &mut self.conn_export {
+                draft.error = Some(String::from("请至少勾选一条连接"));
+            }
+            return;
+        }
+        // 连同目录结构一起导出：先收集被选中连接用到的目录及所有祖先。
+        let mut used: HashSet<u64> = HashSet::new();
+        let mut stack: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|c| chosen.contains(&c.cfg.id))
+            .filter_map(|c| c.cfg.group)
+            .collect();
+        while let Some(id) = stack.pop() {
+            if !used.insert(id) {
+                continue;
+            }
+            if let Some(group) = self.groups.iter().find(|group| group.id == id)
+                && let Some(parent) = group.parent
+            {
+                stack.push(parent);
+            }
+        }
+        // 目录 id 重新编号，父目录一并映射，导出文件与本地 id 无关。
+        let mut mapping: HashMap<u64, u64> = HashMap::new();
+        let mut groups = Vec::new();
+        for group in self.groups.iter().filter(|group| used.contains(&group.id)) {
+            let id = mapping.len() as u64 + 1;
+            mapping.insert(group.id, id);
+            groups.push(ConnGroup {
+                id,
+                name: group.name.clone(),
+                parent: None,
+            });
+        }
+        for group in &mut groups {
+            let source = self
+                .groups
+                .iter()
+                .find(|item| mapping.get(&item.id) == Some(&group.id));
+            group.parent = source
+                .and_then(|item| item.parent)
+                .and_then(|parent| mapping.get(&parent).copied());
+        }
+        let connections: Vec<ConnectionConfig> = self
+            .connections
+            .iter()
+            .filter(|c| chosen.contains(&c.cfg.id))
+            .map(|c| {
+                let mut cfg = c.cfg.clone();
+                cfg.group = cfg.group.and_then(|group| mapping.get(&group).copied());
+                if !draft.include_password {
+                    cfg.password.clear();
+                }
+                cfg
+            })
+            .collect();
+        let count = connections.len();
+        let bundle = ConnectionBundle {
+            app: String::from("rustdb-studio"),
+            connections,
+            groups,
+        };
+        let text = match serde_json::to_string_pretty(&bundle) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("导出连接失败：{error}");
+                self.conn_export = Some(draft);
+                return;
+            }
+        };
+        match std::fs::write(path, text) {
+            Ok(()) => {
+                self.status = format!("已导出 {count} 条连接到 {}", path.display());
+            }
+            Err(error) => {
+                self.status = format!("导出连接失败：{error}");
+                self.conn_export = Some(draft);
+            }
+        }
+    }
+
+    /// 从 JSON 文件导入连接，自动分配新 id，放进当前选中的目录。
+    pub fn import_connections(&mut self, path: &std::path::Path) {
+        self.conn_import_target = false;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("读取连接文件失败：{error}");
+                return;
+            }
+        };
+        let mut bundle = match serde_json::from_str::<ConnectionBundle>(&text) {
+            Ok(bundle) => bundle,
+            Err(_) => match serde_json::from_str::<Vec<ConnectionConfig>>(&text) {
+                Ok(connections) => ConnectionBundle {
+                    app: String::from("rustdb-studio"),
+                    connections,
+                    groups: Vec::new(),
+                },
+                Err(error) => {
+                    self.status = format!("连接文件格式不正确：{error}");
+                    return;
+                }
+            },
+        };
+        if bundle.connections.is_empty() {
+            self.status = String::from("连接文件里没有连接");
+            return;
+        }
+        // 导入到选中的目录下；文件里的顶层目录也挂到这里，保持原有层级。
+        let group = match self.selected {
+            Some(NodeKey::Group(id)) => Some(id),
+            _ => None,
+        };
+        let mut mapping: HashMap<u64, u64> = HashMap::new();
+        for item in &bundle.groups {
+            mapping.insert(item.id, self.alloc_group());
+        }
+        let mut created_groups = 0;
+        for item in bundle.groups.drain(..) {
+            let Some(id) = mapping.get(&item.id).copied() else {
+                continue;
+            };
+            let parent = item
+                .parent
+                .and_then(|parent| mapping.get(&parent).copied())
+                .or(group);
+            let base = if item.name.trim().is_empty() {
+                String::from("导入的目录")
+            } else {
+                item.name.trim().to_string()
+            };
+            let mut name = base.clone();
+            let mut index = 2;
+            while self
+                .groups
+                .iter()
+                .any(|existing| existing.parent == parent && existing.name == name)
+            {
+                name = format!("{base} ({index})");
+                index += 1;
+            }
+            self.groups.push(ConnGroup { id, name, parent });
+            created_groups += 1;
+            if let Some(parent) = parent {
+                self.expanded.insert(NodeKey::Group(parent));
+            }
+        }
+        let mut added = 0;
+        for cfg in bundle.connections.drain(..) {
+            let mut cfg = cfg;
+            cfg.id = self.alloc_conn();
+            let base = if cfg.name.trim().is_empty() {
+                String::from("导入的连接")
+            } else {
+                cfg.name.trim().to_string()
+            };
+            let mut name = base.clone();
+            let mut index = 2;
+            while self.connections.iter().any(|c| c.cfg.name == name) {
+                name = format!("{base} ({index})");
+                index += 1;
+            }
+            cfg.name = name;
+            cfg.group = cfg
+                .group
+                .and_then(|id| mapping.get(&id).copied())
+                .or(group);
+            self.connections.push(ConnState::new(cfg));
+            added += 1;
+            if let Some(group) = group {
+                self.expanded.insert(NodeKey::Group(group));
+            }
+        }
+        self.persist();
+        self.status = if created_groups > 0 {
+            format!("已导入 {added} 条连接和 {created_groups} 个目录")
+        } else {
+            format!("已导入 {added} 条连接")
+        };
     }
 
     // ---------------------------------------------------------------- 事件
@@ -276,6 +1035,27 @@ impl Studio {
                 self.handle_event(id, event);
             }
         }
+        self.poll_test_connection();
+    }
+
+    /// 轮询「测试连接」的临时连接，只关心第一个结果。
+    fn poll_test_connection(&mut self) {
+        let Some(worker) = &self.test_conn else {
+            return;
+        };
+        let mut outcome = None;
+        while let Ok(event) = worker.rx.try_recv() {
+            match event {
+                Event::Connected { info } => outcome = Some((true, info)),
+                Event::Failed { message, .. } => outcome = Some((false, message)),
+                _ => {}
+            }
+        }
+        if let Some((ok, message)) = outcome {
+            self.dialog.testing = false;
+            self.dialog.test_result = Some((ok, message));
+            self.test_conn = None;
+        }
     }
 
     fn handle_event(&mut self, id: u64, event: Event) {
@@ -289,7 +1069,7 @@ impl Studio {
                     conn.info = info;
                     conn.clear_metadata();
                     conn.request_schemas();
-                    if matches!(kind, DbKind::Sqlite) {
+                    if kind.is_file() {
                         self.expanded
                             .insert(NodeKey::Schema(id, String::from("main")));
                     }
@@ -328,12 +1108,27 @@ impl Studio {
                 self.status = message;
             }
             Event::Notice { message } => {
+                self.ddl_queue.clear();
+                self.ddl_busy = false;
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
                     conn.schemas_loading = false;
                     conn.loading_tables.clear();
                     conn.loading_columns.clear();
                 }
                 self.status = message;
+            }
+            Event::ServerInfo { fields, error } => {
+                if let Some(view) = self.server_info.as_mut()
+                    && view.conn == id
+                {
+                    view.loading = false;
+                    if fields.is_empty() {
+                        view.error = error;
+                    } else {
+                        view.fields.extend(fields);
+                        view.error = error;
+                    }
+                }
             }
             Event::Schemas(schemas) => {
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
@@ -420,6 +1215,18 @@ impl Studio {
                     self.run_tab(tab);
                 }
                 self.status = message;
+                self.ddl_busy = false;
+                self.pump_ddl();
+            }
+            Event::Edited { tab, ok, message } => {
+                if let Some(state) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    if ok {
+                        state.error = None;
+                    } else {
+                        state.error = Some(message.clone());
+                    }
+                }
+                self.status = message;
             }
             Event::Ddl { schema, table, sql } => {
                 self.ddl = Some(DdlView {
@@ -433,6 +1240,41 @@ impl Studio {
                     tab.total = Some(total);
                 }
             }
+            Event::BatchProgress {
+                id,
+                done,
+                total,
+                error,
+            } => {
+                let title = self
+                    .transfers
+                    .iter()
+                    .find(|transfer| transfer.id == id)
+                    .map(|transfer| transfer.title.clone())
+                    .unwrap_or_default();
+                if let Some(transfer) = self.transfers.iter_mut().find(|item| item.id == id) {
+                    transfer.done = done;
+                    transfer.total = total;
+                    if let Some(message) = &error {
+                        transfer.errors.push(message.clone());
+                        transfer.finished = true;
+                    } else if done >= total {
+                        transfer.finished = true;
+                    }
+                }
+                match &error {
+                    None if done >= total => {
+                        self.status = format!("{title} 完成，共执行 {total} 条语句");
+                    }
+                    None => {
+                        self.status = format!("{title}：{done}/{total}");
+                    }
+                    Some(message) => {
+                        self.status = format!("{title} 在第 {done} 条失败：{message}");
+                    }
+                }
+            }
+            Event::Rows { id, result } => self.apply_copy_rows(id, result),
         }
     }
 
@@ -488,6 +1330,14 @@ impl Studio {
         if tab.running {
             return;
         }
+        // 重新查询后行号会变，正在行内编辑的状态失效。
+        if self
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab == tab_id)
+        {
+            self.row_edit = None;
+        }
         let Some(conn_id) = tab.conn else {
             self.status = String::from("请先为标签页选择连接");
             return;
@@ -500,6 +1350,16 @@ impl Studio {
             return;
         }
         let kind = conn.cfg.kind;
+        if conn.cfg.read_only && tab.kind == TabKind::Query {
+            if !is_query_sql(tab.sql.trim()) {
+                let message = String::from("该连接是只读连接，只能执行查询语句");
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.error = Some(message.clone());
+                }
+                self.status = message;
+                return;
+            }
+        }
         let (sql, max_rows) = match tab.kind {
             TabKind::Query => {
                 let sql = tab.sql.trim().to_string();
@@ -579,9 +1439,9 @@ impl Studio {
         self.run_tab(id);
     }
 
-    fn new_query_tab(&mut self, conn: Option<u64>, sql: String) {
+    fn new_query_tab(&mut self, conn: Option<u64>, sql: String) -> u64 {
         let conn = conn
-            .or_else(|| self.selected.as_ref().map(NodeKey::connection))
+            .or_else(|| self.selected.as_ref().and_then(NodeKey::connection))
             .or_else(|| {
                 self.active_tab
                     .and_then(|id| self.tabs.iter().find(|t| t.id == id).and_then(|t| t.conn))
@@ -603,6 +1463,7 @@ impl Studio {
         tab.sql = sql;
         self.tabs.push(tab);
         self.active_tab = Some(id);
+        id
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -610,12 +1471,54 @@ impl Studio {
             return;
         };
         self.tabs.remove(index);
+        if self.row_edit.as_ref().is_some_and(|edit| edit.tab == id) {
+            self.row_edit = None;
+        }
         if self.active_tab == Some(id) {
             self.active_tab = self
                 .tabs
                 .get(index.min(self.tabs.len().saturating_sub(1)))
                 .map(|t| t.id);
         }
+    }
+
+    /// 关掉除 `keep` 以外的标签页。
+    fn close_other_tabs(&mut self, keep: u64) {
+        if !self.tabs.iter().any(|t| t.id == keep) {
+            return;
+        }
+        self.tabs.retain(|t| t.id == keep);
+        self.active_tab = Some(keep);
+        if self.row_edit.as_ref().is_some_and(|edit| edit.tab != keep) {
+            self.row_edit = None;
+        }
+    }
+
+    /// 关掉 `id` 右边的全部标签页。
+    fn close_tabs_after(&mut self, id: u64) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.tabs.truncate(index + 1);
+        let active_missing = self
+            .active_tab
+            .is_none_or(|active| !self.tabs.iter().any(|t| t.id == active));
+        if active_missing {
+            self.active_tab = Some(id);
+        }
+        if self
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| !self.tabs.iter().any(|t| t.id == edit.tab))
+        {
+            self.row_edit = None;
+        }
+    }
+
+    fn close_all_tabs(&mut self) {
+        self.tabs.clear();
+        self.active_tab = None;
+        self.row_edit = None;
     }
 
     fn generate_select(&mut self, conn_id: u64, schema: String, table: String) {
@@ -810,6 +1713,261 @@ impl Studio {
         }
     }
 
+    // ---------------------------------------------------------------- 行内编辑
+
+    /// 双击一行进入行内编辑：把这一行的值读进缓冲区，交给表格直接编辑。
+    fn begin_row_edit(&mut self, tab_id: u64, row: usize) {
+        if self
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab == tab_id && edit.row == row)
+        {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.kind != TabKind::Table {
+            return;
+        }
+        let (Some(conn_id), Some((schema, table))) = (tab.conn, tab.object.clone()) else {
+            return;
+        };
+        let Some((result_columns, values)) = tab.result.as_ref().and_then(|result| {
+            result
+                .rows
+                .get(row)
+                .map(|row| (result.columns.clone(), row.clone()))
+        }) else {
+            return;
+        };
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("该连接是只读连接，不能直接改数据；可用弹窗查看这一行");
+            return;
+        }
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            conn.request_columns(&schema, &table);
+        }
+        let Some(columns) = self.table_columns(conn_id, &schema, &table) else {
+            self.status = String::from("正在读取表结构，请稍后再试");
+            return;
+        };
+        let keys: Vec<ColumnInfo> = columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            self.status =
+                String::from("该表没有主键，无法直接改数据；可以用「弹窗编辑」查看这一行");
+            return;
+        }
+        let mut edit_columns = Vec::with_capacity(result_columns.len());
+        let mut edit_values = Vec::with_capacity(result_columns.len());
+        let mut nulls = Vec::with_capacity(result_columns.len());
+        let mut original = Vec::with_capacity(result_columns.len());
+        for (index, column) in result_columns.iter().enumerate() {
+            let value = values.get(index).cloned().flatten();
+            let info = columns
+                .iter()
+                .find(|info| info.name == column.name)
+                .cloned()
+                .unwrap_or(ColumnInfo {
+                    name: column.name.clone(),
+                    data_type: String::new(),
+                    nullable: value.is_none(),
+                    default: None,
+                    primary_key: false,
+                });
+            edit_columns.push(info);
+            nulls.push(value.is_none());
+            edit_values.push(value.clone().unwrap_or_default());
+            original.push(value);
+        }
+        let identity = keys
+            .iter()
+            .map(|column| {
+                let value = result_columns
+                    .iter()
+                    .position(|item| item.name == column.name)
+                    .and_then(|index| values.get(index).cloned().flatten());
+                (column.name.clone(), column.data_type.clone(), value)
+            })
+            .collect();
+        self.row_edit = Some(RowEdit {
+            tab: tab_id,
+            row,
+            columns: edit_columns,
+            values: edit_values,
+            nulls,
+            original,
+            identity,
+            fresh: true,
+        });
+        self.status = String::from(
+            "行内编辑：按 Enter 或点击其他位置即写入数据库，Ctrl+S 保存并刷新，Esc 取消",
+        );
+    }
+
+    /// 行内编辑的一个单元格结束输入，立即写回数据库。
+    fn commit_cell(&mut self, tab_id: u64, row: usize, column: usize) {
+        let Some((info, value, identity)) = ({
+            let Some(edit) = self.row_edit.as_mut() else {
+                return;
+            };
+            if edit.tab != tab_id || edit.row != row || column >= edit.values.len() {
+                return;
+            }
+            if edit.columns[column].primary_key {
+                return;
+            }
+            let value = cell_value(edit, column);
+            if value == edit.original[column] {
+                return;
+            }
+            let info = edit.columns[column].clone();
+            let identity = edit.identity.clone();
+            edit.original[column] = value.clone();
+            Some((info, value, identity))
+        }) else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let (Some(conn_id), Some((schema, table))) = (tab.conn, tab.object.clone()) else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let object = db::object_name(kind, &schema, &table);
+        let sql = format!(
+            "UPDATE {object} SET {} = {} WHERE {}",
+            db::quote_ident(kind, &info.name),
+            sql_literal(&info.data_type, value.as_deref()),
+            where_clause(kind, &identity)
+        );
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(result) = tab.result.as_mut() {
+                if let Some(cell) = result
+                    .rows
+                    .get_mut(row)
+                    .and_then(|cells| cells.get_mut(column))
+                {
+                    *cell = value;
+                }
+            }
+        }
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            conn.send(Request::Edit { tab: tab_id, sql });
+        }
+        self.status = String::from("正在保存修改…");
+    }
+
+    /// 把行内编辑里所有改动合成一条 UPDATE 写库。
+    fn commit_row_edit(&mut self, tab_id: u64) {
+        let Some(edit) = self
+            .row_edit
+            .as_ref()
+            .filter(|edit| edit.tab == tab_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let (Some(conn_id), Some((schema, table))) = (tab.conn, tab.object.clone()) else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let mut sets = Vec::new();
+        let mut pending = Vec::new();
+        for column in 0..edit.values.len() {
+            if edit.columns[column].primary_key {
+                continue;
+            }
+            let value = cell_value(&edit, column);
+            if value == edit.original[column] {
+                continue;
+            }
+            sets.push(format!(
+                "{} = {}",
+                db::quote_ident(kind, &edit.columns[column].name),
+                sql_literal(&edit.columns[column].data_type, value.as_deref())
+            ));
+            pending.push((column, value));
+        }
+        if sets.is_empty() {
+            return;
+        }
+        let object = db::object_name(kind, &schema, &table);
+        let sql = format!(
+            "UPDATE {object} SET {} WHERE {}",
+            sets.join(", "),
+            where_clause(kind, &edit.identity)
+        );
+        for (column, value) in pending {
+            if let Some(edit) = self.row_edit.as_mut() {
+                if column < edit.original.len() {
+                    edit.original[column] = value.clone();
+                }
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if let Some(result) = tab.result.as_mut() {
+                    if let Some(cell) = result
+                        .rows
+                        .get_mut(edit.row)
+                        .and_then(|cells| cells.get_mut(column))
+                    {
+                        *cell = value;
+                    }
+                }
+            }
+        }
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            conn.send(Request::Edit { tab: tab_id, sql });
+        }
+    }
+
+    /// Ctrl+S：提交行内编辑（或弹窗）的改动并刷新数据。
+    fn save_tab(&mut self, tab_id: u64) {
+        if self
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.tab == tab_id)
+        {
+            self.commit_row_edit(tab_id);
+            self.row_edit = None;
+            self.run_tab(tab_id);
+            self.status = String::from("已保存修改并刷新数据");
+        } else if self.row_editor.is_some() {
+            self.submit_row_editor();
+        } else {
+            self.run_tab(tab_id);
+            self.status = String::from("已刷新数据");
+        }
+    }
+
+    fn cancel_row_edit(&mut self) {
+        if self.row_edit.take().is_some() {
+            self.status = String::from("已取消行内编辑");
+        }
+    }
+
     fn delete_rows(&mut self, tab_id: u64) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
@@ -891,6 +2049,10 @@ impl Studio {
         let Some(conn_id) = tab.conn else {
             return;
         };
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("该连接是只读连接，不能修改数据");
+            return;
+        }
         if !self
             .connections
             .iter()
@@ -924,15 +2086,48 @@ impl Studio {
         schema: Option<String>,
         table: Option<String>,
     ) {
-        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+        self.run_ddl_batch(conn_id, vec![sql], schema, table);
+    }
+
+    /// 表结构改动可能包含多条语句，按顺序一条条执行。
+    fn run_ddl_batch(
+        &mut self,
+        conn_id: u64,
+        statements: Vec<String>,
+        schema: Option<String>,
+        table: Option<String>,
+    ) {
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("该连接是只读连接，不能修改表结构");
             return;
-        };
-        if !conn.status.is_ready() {
+        }
+        if !self
+            .connections
+            .iter()
+            .any(|c| c.cfg.id == conn_id && c.status.is_ready())
+        {
             self.status = String::from("连接尚未就绪");
             return;
         }
-        conn.send(Request::Exec { sql, schema, table });
-        self.status = String::from("正在执行…");
+        for sql in statements {
+            self.ddl_queue
+                .push_back((conn_id, sql, schema.clone(), table.clone()));
+        }
+        self.pump_ddl();
+    }
+
+    fn pump_ddl(&mut self) {
+        if self.ddl_busy {
+            return;
+        }
+        let Some((conn_id, sql, schema, table)) = self.ddl_queue.pop_front() else {
+            return;
+        };
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            conn.send(Request::Exec { sql, schema, table });
+            self.ddl_busy = true;
+            self.status = String::from("正在更新表结构…");
+        }
     }
 
     fn build_create_table(&mut self) -> Option<String> {
@@ -1003,6 +2198,223 @@ impl Studio {
         );
     }
 
+    /// 打开已有表的表设计器，按当前列信息填充草稿。
+    fn open_table_designer(&mut self, conn_id: u64, schema: String, table: String) {
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            conn.request_columns(&schema, &table);
+        }
+        let Some(columns) = self.table_columns(conn_id, &schema, &table) else {
+            self.status = String::from("正在读取表结构，请稍后再试");
+            return;
+        };
+        let kind = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind);
+        let notice = match kind {
+            Some(kind) if kind.is_file() => Some(String::from(
+                "SQLite 只能通过 ALTER 增删列、重命名列与表；修改类型 / NOT NULL / 默认值需要重建表。",
+            )),
+            _ => None,
+        };
+        self.designer = Some(TableDesigner {
+            conn: conn_id,
+            schema,
+            name: table.clone(),
+            table: Some(table),
+            columns: columns.iter().map(ColumnDraft::from_column).collect(),
+            original: columns,
+            error: None,
+            notice,
+        });
+    }
+
+    /// 把表设计器的改动翻译成一组 ALTER 语句，按顺序执行。
+    fn save_table_designer(&mut self) {
+        let Some(designer) = self.designer.clone() else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == designer.conn)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let name = designer.name.trim().to_string();
+        if name.is_empty() {
+            self.designer_error(String::from("请填写表名"));
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for draft in &designer.columns {
+            let column = draft.name.trim();
+            if column.is_empty() {
+                self.designer_error(String::from("列名不能为空"));
+                return;
+            }
+            if !seen.insert(column.to_ascii_lowercase()) {
+                self.designer_error(format!("列名「{column}」重复"));
+                return;
+            }
+        }
+        if designer.columns.is_empty() {
+            self.designer_error(String::from("至少要有一列"));
+            return;
+        }
+        let Some(table) = designer.table.clone() else {
+            return;
+        };
+        let old_object = db::object_name(kind, &designer.schema, &table);
+        let mut statements = Vec::new();
+        if name != table {
+            statements.push(match kind.driver() {
+                DbDriver::MySql => format!(
+                    "RENAME TABLE {old_object} TO {}",
+                    db::object_name(kind, &designer.schema, &name)
+                ),
+                _ => format!(
+                    "ALTER TABLE {old_object} RENAME TO {}",
+                    db::quote_ident(kind, &name)
+                ),
+            });
+        }
+        let object = db::object_name(kind, &designer.schema, &name);
+        let mut unsupported = Vec::new();
+        for draft in &designer.columns {
+            let column_name = draft.name.trim();
+            let Some(original_name) = draft.original_name.clone() else {
+                statements.push(add_column_sql(kind, &object, draft));
+                continue;
+            };
+            let Some(original) = designer
+                .original
+                .iter()
+                .find(|column| column.name == original_name)
+                .cloned()
+            else {
+                continue;
+            };
+            if draft.primary_key != original.primary_key {
+                self.designer_error(String::from("暂不支持在表设计器里修改主键"));
+                return;
+            }
+            if draft.name != original_name {
+                statements.push(format!(
+                    "ALTER TABLE {object} RENAME COLUMN {} TO {}",
+                    db::quote_ident(kind, &original_name),
+                    db::quote_ident(kind, column_name)
+                ));
+            }
+            if draft.primary_key {
+                continue;
+            }
+            let type_changed = draft.data_type.trim().to_ascii_uppercase()
+                != original.data_type.trim().to_ascii_uppercase();
+            let null_changed = draft.not_null == original.nullable;
+            let old_default = original.default.clone().unwrap_or_default();
+            let default_changed = draft.default.trim() != old_default.trim();
+            if !(type_changed || null_changed || default_changed) {
+                continue;
+            }
+            match kind.driver() {
+                DbDriver::Sqlite => unsupported.push(column_name.to_string()),
+                DbDriver::MySql => {
+                    let mut part = format!(
+                        "ALTER TABLE {object} MODIFY COLUMN {} {}",
+                        db::quote_ident(kind, column_name),
+                        dialect_type(kind, &draft.data_type)
+                    );
+                    part.push_str(if draft.not_null { " NOT NULL" } else { " NULL" });
+                    if !draft.default.trim().is_empty() {
+                        part.push_str(&format!(" DEFAULT {}", draft.default.trim()));
+                    }
+                    statements.push(part);
+                }
+                DbDriver::Postgres | DbDriver::DuckDb => {
+                    let column = db::quote_ident(kind, column_name);
+                    if type_changed {
+                        statements.push(format!(
+                            "ALTER TABLE {object} ALTER COLUMN {column} TYPE {}",
+                            dialect_type(kind, &draft.data_type)
+                        ));
+                    }
+                    if null_changed {
+                        statements.push(format!(
+                            "ALTER TABLE {object} ALTER COLUMN {column} {}",
+                            if draft.not_null {
+                                "SET NOT NULL"
+                            } else {
+                                "DROP NOT NULL"
+                            }
+                        ));
+                    }
+                    if default_changed {
+                        statements.push(if draft.default.trim().is_empty() {
+                            format!("ALTER TABLE {object} ALTER COLUMN {column} DROP DEFAULT")
+                        } else {
+                            format!(
+                                "ALTER TABLE {object} ALTER COLUMN {column} SET DEFAULT {}",
+                                draft.default.trim()
+                            )
+                        });
+                    }
+                }
+                DbDriver::SqlServer => {
+                    if type_changed || null_changed {
+                        statements.push(format!(
+                            "ALTER TABLE {object} ALTER COLUMN {} {} {}",
+                            db::quote_ident(kind, column_name),
+                            dialect_type(kind, &draft.data_type),
+                            if draft.not_null { "NOT NULL" } else { "NULL" }
+                        ));
+                    }
+                    if default_changed {
+                        unsupported.push(column_name.to_string());
+                    }
+                }
+                DbDriver::ClickHouse => {
+                    unsupported.push(column_name.to_string());
+                }
+            }
+        }
+        if !unsupported.is_empty() {
+            self.designer_error(format!(
+                "{} 不支持修改这些列的类型 / NOT NULL / 默认值：{}。请改用 SQL 重建表。",
+                kind.label(),
+                unsupported.join("、")
+            ));
+            return;
+        }
+        for original in &designer.original {
+            let kept = designer
+                .columns
+                .iter()
+                .any(|draft| draft.original_name.as_deref() == Some(original.name.as_str()));
+            if !kept {
+                statements.push(format!(
+                    "ALTER TABLE {object} DROP COLUMN {}",
+                    db::quote_ident(kind, &original.name)
+                ));
+            }
+        }
+        if statements.is_empty() {
+            self.designer_error(String::from("没有检测到结构改动"));
+            return;
+        }
+        self.designer = None;
+        let schema = designer.schema.clone();
+        self.run_ddl_batch(designer.conn, statements, Some(schema), Some(name));
+    }
+
+    fn designer_error(&mut self, message: String) {
+        if let Some(designer) = &mut self.designer {
+            designer.error = Some(message);
+        }
+    }
+
     fn save_add_column(&mut self) {
         let Some(editor) = self.column_editor.clone() else {
             return;
@@ -1030,7 +2442,7 @@ impl Studio {
             dialect_type(kind, &editor.draft.data_type)
         );
         if editor.draft.not_null {
-            if editor.draft.default.trim().is_empty() && !matches!(kind, DbKind::MySql) {
+            if editor.draft.default.trim().is_empty() && kind.driver() != DbDriver::MySql {
                 if let Some(editor) = &mut self.column_editor {
                     editor.error = Some(String::from("NOT NULL 需要填写默认值"));
                 }
@@ -1065,8 +2477,8 @@ impl Studio {
             Some(kind) => kind,
             None => return,
         };
-        let sql = match kind {
-            DbKind::MySql => format!(
+        let sql = match kind.driver() {
+            DbDriver::MySql => format!(
                 "RENAME TABLE {} TO {}",
                 db::object_name(kind, &draft.schema, &draft.table),
                 db::object_name(kind, &draft.schema, &name)
@@ -1092,7 +2504,7 @@ impl Studio {
             None => return,
         };
         let object = db::object_name(kind, &schema, &table);
-        let sql = if matches!(kind, DbKind::Sqlite) {
+        let sql = if kind.is_file() {
             format!("DELETE FROM {object}")
         } else {
             format!("TRUNCATE TABLE {object}")
@@ -1128,6 +2540,99 @@ impl Studio {
         self.run_ddl(conn_id, sql, Some(schema), Some(table));
     }
 
+    /// 删除数据库。文件型数据库不在这里删文件，避免误删。
+    fn drop_database(&mut self, conn_id: u64, database: String) {
+        let name = database.trim().to_string();
+        if name.is_empty() {
+            self.status = String::from("请先在连接设置里填写数据库名");
+            return;
+        }
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        if kind.is_file() {
+            self.status = String::from("文件型数据库请直接删除对应连接");
+            return;
+        }
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("只读连接不能删除数据库");
+            return;
+        }
+        let quoted = db::quote_ident(kind, &name);
+        let sql = match kind.driver() {
+            DbDriver::MySql | DbDriver::ClickHouse => format!("DROP DATABASE {quoted}"),
+            DbDriver::Postgres => format!("DROP DATABASE {quoted}"),
+            DbDriver::SqlServer => format!("DROP DATABASE {quoted}"),
+            _ => {
+                self.status = String::from("该数据库不支持删除数据库");
+                return;
+            }
+        };
+        self.run_ddl(conn_id, sql, None, None);
+        self.status = format!("正在删除数据库「{name}」…");
+    }
+
+    /// 打开「数据库状态与详情」，先显示本地已知信息，再异步补运行状态。
+    fn open_server_info(&mut self, conn_id: u64) {
+        let Some(index) = self
+            .connections
+            .iter()
+            .position(|c| c.cfg.id == conn_id)
+        else {
+            return;
+        };
+        let ready = self.connections[index].status.is_ready();
+        let fields = {
+            let conn = &self.connections[index];
+            let cfg = &conn.cfg;
+            let state = match &conn.status {
+                ConnStatus::Ready => "已连接",
+                ConnStatus::Connecting => "连接中",
+                ConnStatus::Disconnected => "未连接",
+                ConnStatus::Error(_) => "连接失败",
+            };
+            let address = if cfg.kind.is_file() {
+                cfg.database.clone()
+            } else {
+                format!("{}:{}", cfg.host, cfg.port)
+            };
+            let tables: usize = conn.tables.values().map(|items| items.len()).sum();
+            let mut fields = vec![
+                (String::from("驱动"), cfg.kind.label().to_string()),
+                (String::from("状态"), state.to_string()),
+            ];
+            // 连接后由服务端返回版本等信息，避免同一项出现两次。
+            if !ready {
+                fields.push((String::from("版本"), conn.info.clone()));
+            }
+            fields.push((String::from("地址"), address));
+            fields.push((String::from("用户"), cfg.user.clone()));
+            fields.push((String::from("数据库"), cfg.database.clone()));
+            fields.push((
+                String::from("只读"),
+                String::from(if cfg.read_only { "是" } else { "否" }),
+            ));
+            fields.push((String::from("库 / 空间"), conn.schemas.len().to_string()));
+            fields.push((String::from("已加载对象"), tables.to_string()));
+            fields
+        };
+        self.server_info = Some(ServerInfoView {
+            conn: conn_id,
+            loading: ready,
+            fields,
+            error: None,
+        });
+        self.pending_dialog = Some("server-info");
+        if ready {
+            self.connections[index].send(Request::ServerInfo);
+        }
+    }
+
     fn drop_column(&mut self, conn_id: u64, schema: String, table: String, column: String) {
         let kind = match self
             .connections
@@ -1147,7 +2652,7 @@ impl Studio {
     }
 
     pub fn export_to(&mut self, path: &std::path::Path) {
-        let Some(id) = self.export_target else {
+        let Some((id, format)) = self.export_target else {
             return;
         };
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
@@ -1158,11 +2663,279 @@ impl Studio {
             self.export_target = None;
             return;
         };
-        match write_csv(path, result) {
-            Ok(()) => self.status = format!("已导出到 {}", path.display()),
+        let outcome = match format {
+            ExportFormat::Csv => write_csv(path, result),
+            ExportFormat::Json => write_json(path, result),
+            ExportFormat::Sql => write_sql(path, &tab.title, result),
+        };
+        match outcome {
+            Ok(()) => self.status = format!("已导出 {} 到 {}", format.label(), path.display()),
             Err(message) => self.status = format!("导出失败：{message}"),
         }
         self.export_target = None;
+    }
+
+    // ---------------------------------------------------------------- 导入 / 复制
+
+    /// 从 CSV / JSON / SQL 文件导入数据。
+    pub fn import_file(&mut self, path: &std::path::Path) {
+        let Some(tab_id) = self.import_target.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let conn_id = tab.conn;
+        let object = tab.object.clone();
+        let title = tab.title.clone();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("读取文件失败：{error}");
+                return;
+            }
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        if extension == "sql" {
+            self.new_query_tab(conn_id, text.to_string());
+            self.status = format!("已把 {} 打开到查询标签页", path.display());
+            return;
+        }
+        let Some(conn_id) = conn_id else {
+            self.status = String::from("请先连接目标数据库");
+            return;
+        };
+        let Some((schema, table)) = object else {
+            self.status = String::from("请在表数据标签页导入数据");
+            return;
+        };
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("只读连接不能导入数据");
+            return;
+        }
+        let kind = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind);
+        let Some(kind) = kind else {
+            self.status = String::from("该数据库不支持文件导入");
+            return;
+        };
+        let types: HashMap<String, String> = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .and_then(|conn| conn.columns.get(&(schema.clone(), table.clone())))
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|column| (column.name.clone(), column.data_type.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (header, data) = if extension == "json" {
+            match json_table(text) {
+                Some(pair) => pair,
+                None => {
+                    self.status = String::from("JSON 需要是对象数组，例如 [{\"id\": 1}]");
+                    return;
+                }
+            }
+        } else {
+            let mut rows = parse_csv(text);
+            if rows.len() < 2 {
+                self.status = String::from("CSV 至少需要表头行和一行数据");
+                return;
+            }
+            let header = rows.remove(0);
+            (header, rows)
+        };
+        if data.len() > 50_000 {
+            self.status = String::from("文件行数超过 50000，请拆分后再导入");
+            return;
+        }
+        let column_types: Vec<String> = header
+            .iter()
+            .map(|name| types.get(name).cloned().unwrap_or_default())
+            .collect();
+        let mut sqls = Vec::with_capacity(data.len());
+        for row in &data {
+            let cells: Vec<Option<String>> = header
+                .iter()
+                .enumerate()
+                .map(|(index, _)| row.get(index).cloned().filter(|value| !value.is_empty()))
+                .collect();
+            sqls.push(db::insert_row_sql(
+                kind,
+                &schema,
+                &table,
+                &header,
+                &column_types,
+                &cells,
+            ));
+        }
+        self.start_transfer(format!("导入 {title}"), conn_id, sqls);
+    }
+
+    /// 把一批语句交给指定连接执行，并记录进度。
+    fn start_transfer(&mut self, title: String, conn_id: u64, sqls: Vec<String>) {
+        if sqls.is_empty() {
+            self.status = format!("{title}：没有需要执行的语句");
+            return;
+        }
+        let id = self.next_transfer;
+        self.next_transfer += 1;
+        let total = sqls.len();
+        self.transfers.push(Transfer {
+            id,
+            title: title.clone(),
+            total,
+            done: 0,
+            errors: Vec::new(),
+            finished: false,
+        });
+        self.status = format!("{title}：0/{total}");
+        if let Some(state) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+            state.send(Request::Batch { id, sqls });
+        }
+    }
+
+    /// 开始跨连接复制：先读源表全部数据。
+    pub fn start_copy(&mut self) {
+        let Some(dialog) = self.copy.clone() else {
+            return;
+        };
+        let Some(target) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == dialog.target && c.status.is_ready())
+        else {
+            if let Some(copy) = &mut self.copy {
+                copy.error = Some(String::from("请选择一个已连接的目标连接"));
+            }
+            return;
+        };
+        if target.cfg.read_only {
+            if let Some(copy) = &mut self.copy {
+                copy.error = Some(String::from("目标连接是只读连接"));
+            }
+            return;
+        }
+        let target_name = dialog.target_name.trim();
+        if target_name.is_empty() {
+            if let Some(copy) = &mut self.copy {
+                copy.error = Some(String::from("请填写目标表名"));
+            }
+            return;
+        }
+        let Some(source) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == dialog.conn && c.status.is_ready())
+        else {
+            if let Some(copy) = &mut self.copy {
+                copy.error = Some(String::from("源连接已断开"));
+            }
+            return;
+        };
+        let source_kind = source.cfg.kind;
+        let columns = source
+            .columns
+            .get(&(dialog.schema.clone(), dialog.table.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let create = if dialog.create_table {
+            let mut translated = columns.clone();
+            for column in &mut translated {
+                column.data_type = dialect_type(target.cfg.kind, &column.data_type);
+            }
+            Some(db::compose_ddl(
+                target.cfg.kind,
+                &dialog.schema,
+                target_name,
+                &translated,
+            ))
+        } else {
+            None
+        };
+        let id = self.next_transfer;
+        self.next_transfer += 1;
+        self.transfers.push(Transfer {
+            id,
+            title: format!("复制 {} → {}", dialog.table, target_name),
+            total: 0,
+            done: 0,
+            errors: Vec::new(),
+            finished: false,
+        });
+        self.copy_jobs.push(CopyJob {
+            id,
+            target: dialog.target,
+            schema: dialog.schema.clone(),
+            table: target_name.to_string(),
+            create,
+            columns,
+        });
+        let sql = format!(
+            "SELECT * FROM {}",
+            db::object_name(source_kind, &dialog.schema, &dialog.table)
+        );
+        if let Some(state) = self.connections.iter_mut().find(|c| c.cfg.id == dialog.conn) {
+            state.send(Request::FetchRows { id, sql });
+        }
+        self.status = String::from("正在读取源表数据…");
+    }
+
+    /// 源表数据到了以后，拼出目标库的建表与插入语句。
+    fn apply_copy_rows(&mut self, id: u64, result: QueryResult) {
+        let Some(index) = self.copy_jobs.iter().position(|job| job.id == id) else {
+            return;
+        };
+        let job = self.copy_jobs.remove(index);
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == job.target)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let names: Vec<String> = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let mut types: Vec<String> = Vec::with_capacity(names.len());
+        for name in &names {
+            let data_type = job
+                .columns
+                .iter()
+                .find(|column| &column.name == name)
+                .map(|column| dialect_type(kind, &column.data_type))
+                .unwrap_or_default();
+            types.push(data_type);
+        }
+        let mut sqls = Vec::new();
+        if let Some(ddl) = job.create {
+            sqls.push(ddl);
+        }
+        for row in &result.rows {
+            sqls.push(db::insert_row_sql(
+                kind,
+                &job.schema,
+                &job.table,
+                &names,
+                &types,
+                row,
+            ));
+        }
+        self.start_transfer(format!("复制 {}", job.table), job.target, sqls);
     }
 
     // ---------------------------------------------------------------- 动作
@@ -1174,8 +2947,30 @@ impl Studio {
                 self.dialog.editing = None;
                 self.dialog.draft = ConnectionConfig::new(id);
                 self.dialog.error = None;
+                self.dialog.test_result = None;
+                self.dialog.testing = false;
                 ui.open_dialog("connection");
             }
+            Action::NewConnectionInGroup(group) => {
+                let id = self.alloc_conn();
+                self.dialog.editing = None;
+                self.dialog.draft = ConnectionConfig::new(id);
+                self.dialog.draft.group = group;
+                self.dialog.error = None;
+                self.dialog.test_result = None;
+                self.dialog.testing = false;
+                ui.open_dialog("connection");
+            }
+            Action::NewGroup(parent) => {
+                self.new_group(parent);
+                ui.open_dialog("group");
+            }
+            Action::RenameGroup(id) => {
+                self.rename_group(id);
+                ui.open_dialog("group");
+            }
+            Action::SaveGroup => self.save_group(),
+            Action::AskDeleteGroup(id) => self.confirm = Some(Confirm::DeleteGroup(id)),
             Action::EditConnection(id) => {
                 let Some(conn) = self.connections.iter().find(|c| c.cfg.id == id) else {
                     return;
@@ -1183,7 +2978,24 @@ impl Studio {
                 self.dialog.editing = Some(id);
                 self.dialog.draft = conn.cfg.clone();
                 self.dialog.error = None;
+                self.dialog.test_result = None;
+                self.dialog.testing = false;
                 ui.open_dialog("connection");
+            }
+            Action::TestConnection => {
+                if self.dialog.testing {
+                    return;
+                }
+                let mut cfg = self.dialog.draft.clone();
+                if cfg.name.trim().is_empty() {
+                    cfg.name = String::from("测试连接");
+                }
+                if !cfg.kind.is_file() && cfg.port == 0 {
+                    cfg.port = cfg.kind.default_port();
+                }
+                self.test_conn = Some(Worker::spawn(cfg, ui.waker()));
+                self.dialog.testing = true;
+                self.dialog.test_result = None;
             }
             Action::SaveConnection { connect } => self.save_connection(connect, ui),
             Action::Connect(id) => self.connect(id, ui.waker()),
@@ -1218,8 +3030,13 @@ impl Studio {
                 }
             }
             Action::OpenTable(id, schema, table) => self.open_table(id, schema, table),
-            Action::NewQueryTab(conn) => self.new_query_tab(conn, String::new()),
+            Action::NewQueryTab(conn) => {
+                self.new_query_tab(conn, String::new());
+            }
             Action::CloseTab(id) => self.close_tab(id),
+            Action::CloseOtherTabs(id) => self.close_other_tabs(id),
+            Action::CloseTabsAfter(id) => self.close_tabs_after(id),
+            Action::CloseAllTabs => self.close_all_tabs(),
             Action::RunTab(id) => self.run_tab(id),
             Action::RefreshTab(id) => {
                 self.run_tab(id);
@@ -1232,7 +3049,7 @@ impl Studio {
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| String::from("result"));
                 let name = format!("{}.csv", sanitize_filename(&title));
-                self.export_target = Some(id);
+                self.export_target = Some((id, ExportFormat::Csv));
                 ui.show_file_dialog(
                     "export",
                     cpui::FileDialog::save_file()
@@ -1240,6 +3057,192 @@ impl Studio {
                         .file_name(name)
                         .filter("CSV", &["csv"]),
                 );
+            }
+            Action::ExportTabAs(id, format) => {
+                let title = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| String::from("result"));
+                let name = format!("{}.{}", sanitize_filename(&title), format.extension());
+                self.export_target = Some((id, format));
+                ui.show_file_dialog(
+                    "export",
+                    cpui::FileDialog::save_file()
+                        .title(format!("导出为 {}", format.label()))
+                        .file_name(name)
+                        .filter(format.label(), &[format.extension()]),
+                );
+            }
+            Action::ImportTab(id) => {
+                self.import_target = Some(id);
+                ui.show_file_dialog(
+                    "import",
+                    cpui::FileDialog::open_file()
+                        .title("导入数据")
+                        .filter("CSV / JSON / SQL", &["csv", "json", "sql"]),
+                );
+            }
+            Action::CopyTable(conn, schema, table) => {
+                let target = self
+                    .connections
+                    .iter()
+                    .find(|c| c.cfg.id != conn && c.status.is_ready())
+                    .map(|c| c.cfg.id)
+                    .or_else(|| {
+                        self.connections
+                            .iter()
+                            .find(|c| c.cfg.id != conn)
+                            .map(|c| c.cfg.id)
+                    });
+                self.copy = Some(CopyDialog {
+                    conn,
+                    schema,
+                    table: table.clone(),
+                    target: target.unwrap_or(0),
+                    target_name: table,
+                    create_table: true,
+                    error: None,
+                });
+                ui.open_dialog("copy");
+            }
+            Action::StartCopy => self.start_copy(),
+            Action::MoveConnection(conn, group) => self.move_connection(conn, group),
+            Action::MoveConnectionBeside(conn, target, after) => {
+                self.reorder_connection(conn, target, after)
+            }
+            Action::MoveConnectionUp(conn) => self.move_connection_step(conn, true),
+            Action::MoveConnectionDown(conn) => self.move_connection_step(conn, false),
+            Action::AskDropDatabase(conn, database) => {
+                self.confirm = Some(Confirm::DropDatabase { conn, database });
+            }
+            Action::DuplicateConnection(conn) => self.duplicate_connection(conn),
+            Action::NewDatabase(conn) => {
+                let kind = self
+                    .connections
+                    .iter()
+                    .find(|c| c.cfg.id == conn)
+                    .map(|c| c.cfg.kind);
+                let Some(kind) = kind else {
+                    return;
+                };
+                let file = if kind.is_file() {
+                    self.connections
+                        .iter()
+                        .find(|c| c.cfg.id == conn)
+                        .map(|c| {
+                            let dir = std::path::Path::new(&c.cfg.database)
+                                .parent()
+                                .map(|dir| dir.to_path_buf())
+                                .unwrap_or_default();
+                            dir.join(format!("new.{}", if kind == DbKind::DuckDb { "duckdb" } else { "db" }))
+                                .display()
+                                .to_string()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.create_db = Some(CreateDbDraft {
+                    conn,
+                    name: String::new(),
+                    file,
+                    error: None,
+                });
+                ui.open_dialog("create-db");
+            }
+            Action::CreateDatabase => self.create_database(ui.waker()),
+            Action::OpenConnExport => {
+                self.conn_export = Some(ConnExportDraft {
+                    selected: self
+                        .connections
+                        .iter()
+                        .map(|c| (c.cfg.id, true))
+                        .collect(),
+                    include_password: true,
+                    error: None,
+                });
+                ui.open_dialog("conn-export");
+            }
+            Action::ExportConnections => {
+                self.conn_export_target = true;
+                ui.show_file_dialog(
+                    "conn-export-file",
+                    cpui::FileDialog::save_file()
+                        .title("导出连接")
+                        .file_name("rustdb-connections.json")
+                        .filter("JSON", &["json"]),
+                );
+            }
+            Action::ImportConnections => {
+                self.conn_import_target = true;
+                ui.show_file_dialog(
+                    "conn-import-file",
+                    cpui::FileDialog::open_file()
+                        .title("导入连接")
+                        .filter("JSON", &["json"]),
+                );
+            }
+            Action::ToggleTransfers => self.transfer_open = !self.transfer_open,
+            Action::Quit => {
+                self.persist();
+                ui.quit();
+            }
+            Action::NewSqlFolder => {
+                self.sidebar_tab = SidebarTab::Sql;
+                self.sql_draft = Some(SqlDraft {
+                    id: None,
+                    folder: None,
+                    name: String::from("新建文件夹"),
+                    sql: String::new(),
+                    folder_only: true,
+                    error: None,
+                });
+                ui.open_dialog("sql");
+            }
+            Action::NewSqlSnippet => {
+                self.sidebar_tab = SidebarTab::Sql;
+                self.sql_draft = Some(SqlDraft {
+                    id: None,
+                    folder: None,
+                    name: String::from("未命名 SQL"),
+                    sql: String::new(),
+                    folder_only: false,
+                    error: None,
+                });
+                ui.open_dialog("sql");
+            }
+            Action::SaveCurrentSql(id) => {
+                let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+                    return;
+                };
+                self.sql_draft = Some(SqlDraft {
+                    id: None,
+                    folder: None,
+                    name: tab.title.clone(),
+                    sql: tab.sql.clone(),
+                    folder_only: false,
+                    error: None,
+                });
+                ui.open_dialog("sql");
+            }
+            Action::OpenSnippet(id) => {
+                if let Some(snippet) = self.sql_snippets.iter().find(|item| item.id == id) {
+                    let (name, sql) = (snippet.name.clone(), snippet.sql.clone());
+                    self.new_query_tab(None, sql);
+                    self.status = format!("已打开「{name}」");
+                }
+            }
+            Action::DeleteSnippet(id) => {
+                self.sql_snippets.retain(|item| item.id != id);
+                self.persist();
+                self.status = String::from("已从 SQL 库删除");
+            }
+            Action::SaveSqlDraft => {
+                if self.save_sql_draft() {
+                    ui.close_dialog("sql");
+                }
             }
             Action::GenerateSelect(id, schema, table) => self.generate_select(id, schema, table),
             Action::CopyText(text) => {
@@ -1255,7 +3258,10 @@ impl Studio {
                 };
                 ui.set_appearance(self.appearance);
             }
-            Action::ToggleHistory => self.history_open = !self.history_open,
+            Action::ToggleHistory => {
+                self.history_open = true;
+                self.sidebar_tab = SidebarTab::Sql;
+            }
             Action::OpenHistory(index) => {
                 if let Some(entry) = self.history.get(index).cloned() {
                     self.new_query_tab(entry.conn, entry.sql);
@@ -1267,12 +3273,27 @@ impl Studio {
                 self.status = String::from("已清空 SQL 历史");
             }
             Action::ShowAbout => ui.open_dialog("about"),
+            Action::SetSidebarTab(tab) => {
+                self.sidebar_tab = tab;
+                if tab == SidebarTab::Sql {
+                    self.sql_library_open = true;
+                }
+            }
+            Action::OpenGithub => open_project_page(),
+            Action::ShowServerInfo(id) | Action::RefreshServerInfo(id) => {
+                self.open_server_info(id);
+            }
             Action::EditRow(tab, row) => {
+                self.row_edit = None;
                 self.open_row_editor(tab, row, false);
                 if self.row_editor.is_some() {
                     ui.open_dialog("row-editor");
                 }
             }
+            Action::BeginRowEdit(tab, row) => self.begin_row_edit(tab, row),
+            Action::CommitCell { tab, row, column } => self.commit_cell(tab, row, column),
+            Action::SaveTab(tab) => self.save_tab(tab),
+            Action::CancelRowEdit => self.cancel_row_edit(),
             Action::InsertRow(tab) => {
                 self.open_row_editor(tab, 0, true);
                 if self.row_editor.is_some() {
@@ -1293,11 +3314,21 @@ impl Studio {
                     conn,
                     schema,
                     name: String::new(),
+                    table: None,
                     columns: vec![ColumnDraft::new(0)],
+                    original: Vec::new(),
                     error: None,
+                    notice: None,
                 });
                 ui.open_dialog("table-designer");
             }
+            Action::OpenTableDesigner(conn, schema, table) => {
+                self.open_table_designer(conn, schema, table);
+                if self.designer.is_some() {
+                    ui.open_dialog("table-designer");
+                }
+            }
+            Action::SaveTableDesigner => self.save_table_designer(),
             Action::SaveNewTable => self.save_new_table(),
             Action::AskDropTable(conn, schema, table) => {
                 self.confirm = Some(Confirm::DropTable {
@@ -1360,6 +3391,7 @@ impl Studio {
     pub fn confirm_action(&mut self, confirm: Confirm) {
         match confirm {
             Confirm::DeleteConnection(id) => self.remove_connection(id),
+            Confirm::DeleteGroup(id) => self.delete_group(id),
             Confirm::DropTable {
                 conn,
                 schema,
@@ -1377,6 +3409,7 @@ impl Studio {
                 column,
             } => self.drop_column(conn, schema, table, column),
             Confirm::DeleteRows(tab) => self.delete_rows(tab),
+            Confirm::DropDatabase { conn, database } => self.drop_database(conn, database),
         }
     }
 
@@ -1387,9 +3420,12 @@ impl Studio {
             self.dialog.error = Some(String::from("请填写连接名称"));
             return;
         }
-        if matches!(draft.kind, DbKind::Sqlite) {
+        if draft.kind.is_file() {
             if draft.database.trim().is_empty() {
-                self.dialog.error = Some(String::from("请选择 SQLite 数据库文件"));
+                self.dialog.error = Some(format!(
+                    "请选择 {} 数据库文件",
+                    draft.kind.label()
+                ));
                 return;
             }
         } else {
@@ -1433,10 +3469,104 @@ impl App for Studio {
     }
 }
 
+/// 只读连接允许执行的语句：查询类。
+fn is_query_sql(sql: &str) -> bool {
+    let text = sql.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let mut seen = false;
+    for statement in text.split(';') {
+        let first = first_keyword(statement);
+        if first.is_empty() {
+            continue;
+        }
+        seen = true;
+        if !matches!(
+            first.as_str(),
+            "select" | "with" | "show" | "describe" | "desc" | "explain" | "pragma" | "values" | "table"
+        ) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// 跳过语句开头的注释与空白，取出第一个关键字。
+fn first_keyword(statement: &str) -> String {
+    let mut rest = statement.trim_start();
+    loop {
+        if let Some(tail) = rest.strip_prefix("--") {
+            match tail.find('\n') {
+                Some(index) => rest = tail[index + 1..].trim_start(),
+                None => return String::new(),
+            }
+        } else if let Some(tail) = rest.strip_prefix("/*") {
+            match tail.find("*/") {
+                Some(index) => rest = tail[index + 2..].trim_start(),
+                None => return String::new(),
+            }
+        } else {
+            break;
+        }
+    }
+    rest.split(|ch: char| ch.is_whitespace() || ch == '(')
+        .find(|word| !word.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 /// 结果集里某个单元格的值。
 fn row_value(result: &QueryResult, row: usize, column: &str) -> Option<Option<String>> {
     let index = result.columns.iter().position(|item| item.name == column)?;
     Some(result.rows.get(row)?.get(index)?.clone())
+}
+
+/// 行内编辑缓冲对应的最终值；清空后的可空列写回 NULL。
+fn cell_value(edit: &RowEdit, column: usize) -> Option<String> {
+    if edit.nulls.get(column).copied().unwrap_or(false) {
+        return None;
+    }
+    let text = edit.values.get(column).cloned().unwrap_or_default();
+    if text.is_empty() && edit.columns.get(column).is_some_and(|info| info.nullable) {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// 用主键定位一行的 WHERE 条件。
+fn where_clause(kind: DbKind, identity: &[(String, String, Option<String>)]) -> String {
+    if identity.is_empty() {
+        return String::from("1 = 1");
+    }
+    identity
+        .iter()
+        .map(|(name, data_type, value)| {
+            let column = db::quote_ident(kind, name);
+            match value {
+                Some(value) => format!("{column} = {}", sql_literal(data_type, Some(value))),
+                None => format!("{column} IS NULL"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// 添加一列的 ALTER 语句。
+fn add_column_sql(kind: DbKind, object: &str, draft: &ColumnDraft) -> String {
+    let mut sql = format!(
+        "ALTER TABLE {object} ADD COLUMN {} {}",
+        db::quote_ident(kind, draft.name.trim()),
+        dialect_type(kind, &draft.data_type)
+    );
+    if draft.not_null {
+        sql.push_str(" NOT NULL");
+    }
+    if !draft.default.trim().is_empty() {
+        sql.push_str(&format!(" DEFAULT {}", draft.default.trim()));
+    }
+    sql
 }
 
 /// 把文本值写成 SQL 字面量，NULL 保持为 NULL。
@@ -1477,12 +3607,12 @@ fn is_integer_type(data_type: &str) -> bool {
 
 /// 各数据库对列类型的等价写法。
 fn dialect_type(kind: DbKind, data_type: &str) -> String {
-    match (kind, data_type) {
-        (DbKind::Postgres, "DOUBLE") => String::from("DOUBLE PRECISION"),
-        (DbKind::Postgres, "BLOB") => String::from("BYTEA"),
-        (DbKind::Sqlite, "BOOLEAN") => String::from("INTEGER"),
-        (DbKind::Postgres, "DATETIME") => String::from("TIMESTAMP"),
-        (DbKind::MySql, "BOOLEAN") => String::from("TINYINT(1)"),
+    match (kind.driver(), data_type) {
+        (DbDriver::Postgres, "DOUBLE") => String::from("DOUBLE PRECISION"),
+        (DbDriver::Postgres, "BLOB") => String::from("BYTEA"),
+        (DbDriver::Sqlite, "BOOLEAN") => String::from("INTEGER"),
+        (DbDriver::Postgres, "DATETIME") => String::from("TIMESTAMP"),
+        (DbDriver::MySql, "BOOLEAN") => String::from("TINYINT(1)"),
         _ => data_type.to_string(),
     }
 }
@@ -1533,5 +3663,141 @@ fn csv_field(value: &str) -> String {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_string()
+    }
+}
+
+/// 导出为 JSON 数组，每个对象使用列名做键。
+fn write_json(path: &std::path::Path, result: &QueryResult) -> Result<(), String> {
+    use std::io::Write;
+    let rows: Vec<serde_json::Value> = result
+        .rows
+        .iter()
+        .map(|row| {
+            let mut object = serde_json::Map::new();
+            for (index, column) in result.columns.iter().enumerate() {
+                let value = row
+                    .get(index)
+                    .and_then(|cell| cell.as_deref())
+                    .map(|cell| serde_json::Value::String(cell.to_string()))
+                    .unwrap_or(serde_json::Value::Null);
+                object.insert(column.name.clone(), value);
+            }
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&serde_json::Value::Array(rows))
+        .map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// 导出为 INSERT 语句，方便搬到别的库执行。
+fn write_sql(
+    path: &std::path::Path,
+    table: &str,
+    result: &QueryResult,
+) -> Result<(), String> {
+    use std::io::Write;
+    let columns: Vec<String> = result
+        .columns
+        .iter()
+        .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
+        .collect();
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    writeln!(file, "-- 由 RustDB Studio 导出").map_err(|e| e.to_string())?;
+    for row in &result.rows {
+        let values: Vec<String> = row
+            .iter()
+            .map(|cell| match cell {
+                None => String::from("NULL"),
+                Some(text) => format!("'{}'", text.replace('\'', "''")),
+            })
+            .collect();
+        writeln!(
+            file,
+            "INSERT INTO \"{}\" ({}) VALUES ({});",
+            table.replace('"', "\"\""),
+            columns.join(", "),
+            values.join(", ")
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    file.flush().map_err(|e| e.to_string())
+}
+
+/// 解析 CSV，支持引号、转义引号与字段内换行。
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted => {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+            '"' if field.is_empty() => quoted = true,
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\r' if !quoted => {}
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => field.push(ch),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows.retain(|line| !(line.len() == 1 && line[0].trim().is_empty()));
+    rows
+}
+
+/// 把 JSON 对象数组转成表头 + 数据行。
+fn json_table(text: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let array = value.as_array()?;
+    let mut header: Vec<String> = Vec::new();
+    for item in array {
+        if let Some(object) = item.as_object() {
+            for key in object.keys() {
+                if !header.contains(key) {
+                    header.push(key.clone());
+                }
+            }
+        }
+    }
+    if header.is_empty() {
+        return None;
+    }
+    let rows = array
+        .iter()
+        .map(|item| {
+            header
+                .iter()
+                .map(|key| {
+                    item.get(key)
+                        .map(json_cell_text)
+                        .flatten()
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+    Some((header, rows))
+}
+
+fn json_cell_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }

@@ -1,7 +1,11 @@
 //! 界面布局与组件。
 
+use std::collections::HashSet;
+use std::time::Duration;
+
 use cpui::{
-    Align, Appearance, FileDialog, IconName, KeyCode, Shortcut, Sort, Style, TableColumn, Ui,
+    Align, Appearance, FileDialog, IconName, Key, KeyCode, Place, Shortcut, Sort, Style, TableColumn,
+    Ui,
 };
 
 use crate::app::{ConnDialog, ConnState, Studio};
@@ -27,6 +31,42 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
         }
     }
 
+    if app.import_target.is_some() {
+        if let Some(path) = ui
+            .file_dialog_result("import")
+            .and_then(|paths| paths.first())
+            .cloned()
+        {
+            app.import_file(&path);
+        } else if ui.file_dialog_outcome("import").is_some() {
+            app.import_target = None;
+        }
+    }
+
+    if app.conn_export_target {
+        if let Some(path) = ui
+            .file_dialog_result("conn-export-file")
+            .and_then(|paths| paths.first())
+            .cloned()
+        {
+            app.export_connections(&path);
+        } else if ui.file_dialog_outcome("conn-export-file").is_some() {
+            app.conn_export_target = false;
+        }
+    }
+
+    if app.conn_import_target {
+        if let Some(path) = ui
+            .file_dialog_result("conn-import-file")
+            .and_then(|paths| paths.first())
+            .cloned()
+        {
+            app.import_connections(&path);
+        } else if ui.file_dialog_outcome("conn-import-file").is_some() {
+            app.conn_import_target = false;
+        }
+    }
+
     let mut actions = Vec::new();
     shortcuts(ui, app, &mut actions);
 
@@ -43,16 +83,32 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             show_inspector,
             editor_height,
             dialog,
+            groups,
             confirm,
             row_editor,
+            row_edit,
+            completion,
+            completion_kick,
             designer,
             column_editor,
             rename,
+            group_edit,
             ddl,
             status,
             history,
             history_open,
             appearance,
+            copy,
+            transfers,
+            transfer_open,
+            sql_folders,
+            sql_snippets,
+            sql_library_open,
+            sql_draft,
+            sidebar_tab,
+            conn_export,
+            create_db,
+            server_info,
             ..
         } = app;
 
@@ -66,16 +122,6 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                 appearance,
                 &mut actions,
             );
-            menus(
-                ui,
-                connections,
-                tabs,
-                active_tab,
-                selected,
-                show_inspector,
-                appearance,
-                &mut actions,
-            );
             ui.separator();
             ui.resizable(sidebar_width)
                 .min(200.0)
@@ -85,11 +131,16 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                     sidebar(
                         ui,
                         connections,
+                        groups,
                         selected,
                         expanded,
                         filter,
+                        sql_folders,
+                        sql_snippets,
+                        sql_library_open,
                         history,
                         history_open,
+                        sidebar_tab,
                         &mut actions,
                     )
                 })
@@ -97,24 +148,35 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                     workspace(
                         ui,
                         connections,
+                        groups,
                         tabs,
                         active_tab,
                         selected,
                         show_inspector,
                         inspector_width,
                         editor_height,
+                        row_edit,
+                        completion,
+                        completion_kick,
                         &mut actions,
                     )
                 });
             status_bar(ui, status, connections, tabs, active_tab);
         });
 
-        connection_dialog(ui, dialog, &mut actions);
+        connection_dialog(ui, dialog, groups, &mut actions);
         confirm_dialog(ui, connections, confirm, &mut actions);
         row_editor_dialog(ui, row_editor, &mut actions);
         designer_dialog(ui, designer, &mut actions);
         add_column_dialog(ui, column_editor, &mut actions);
         rename_dialog(ui, rename, &mut actions);
+        group_dialog(ui, group_edit, groups, &mut actions);
+        copy_dialog(ui, copy, connections, &mut actions);
+        sql_dialog(ui, sql_draft, sql_folders, &mut actions);
+        server_info_dialog(ui, server_info, connections, &mut actions);
+        conn_export_dialog(ui, conn_export, connections, &mut actions);
+        create_db_dialog(ui, create_db, connections, &mut actions);
+        transfers_dialog(ui, transfers, transfer_open);
         ddl_dialog(ui, ddl);
         about_dialog(ui);
     }
@@ -122,6 +184,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
     for action in actions {
         app.apply(action, ui);
     }
+    app.auto_persist();
 }
 
 fn shortcuts(ui: &mut Ui<'_>, app: &Studio, actions: &mut Vec<Action>) {
@@ -133,7 +196,7 @@ fn shortcuts(ui: &mut Ui<'_>, app: &Studio, actions: &mut Vec<Action>) {
     }
     if ui.shortcut_pressed(Shortcut::command('t')) {
         actions.push(Action::NewQueryTab(
-            app.selected.as_ref().map(NodeKey::connection),
+            app.selected.as_ref().and_then(NodeKey::connection),
         ));
     }
     if ui.shortcut_pressed(Shortcut::command('n')) {
@@ -149,6 +212,14 @@ fn shortcuts(ui: &mut Ui<'_>, app: &Studio, actions: &mut Vec<Action>) {
             actions.push(Action::RefreshTab(id));
         }
     }
+    if ui.shortcut_pressed(Shortcut::command('s')) {
+        if let Some(id) = active {
+            actions.push(Action::SaveTab(id));
+        }
+    }
+    if app.row_edit.is_some() && ui.shortcut_pressed(Shortcut::new(cpui::Key::Escape)) {
+        actions.push(Action::CancelRowEdit);
+    }
     if ui.shortcut_pressed(Shortcut::command('e').shift()) {
         if let Some(id) = active {
             actions.push(Action::ExportTab(id));
@@ -162,25 +233,6 @@ fn active_connection(active_tab: &Option<u64>, tabs: &[Tab]) -> Option<u64> {
         .and_then(|t| t.conn)
 }
 
-/// 选中节点对应的表，列节点会带上列名。
-fn table_target(selected: &Option<NodeKey>) -> Option<(u64, String, String, Option<String>)> {
-    match selected {
-        Some(NodeKey::Table {
-            conn,
-            schema,
-            table,
-            ..
-        }) => Some((*conn, schema.clone(), table.clone(), None)),
-        Some(NodeKey::Column {
-            conn,
-            schema,
-            table,
-            column,
-        }) => Some((*conn, schema.clone(), table.clone(), Some(column.clone()))),
-        _ => None,
-    }
-}
-
 /// Ctrl+Enter 会被多行输入框当作普通 Enter 消费，这里直接读取原始快捷键。
 fn command_enter(ui: &Ui<'_>) -> bool {
     ui.input().shortcuts.iter().any(|shortcut| {
@@ -189,215 +241,6 @@ fn command_enter(ui: &Ui<'_>) -> bool {
     })
 }
 
-fn menus(
-    ui: &mut Ui<'_>,
-    connections: &mut [ConnState],
-    tabs: &mut [Tab],
-    active_tab: &mut Option<u64>,
-    selected: &Option<NodeKey>,
-    show_inspector: &mut bool,
-    appearance: &Appearance,
-    actions: &mut Vec<Action>,
-) {
-    let conn_id =
-        active_connection(active_tab, tabs).or_else(|| connections.first().map(|c| c.cfg.id));
-    let target = table_target(selected);
-    let schema_id = match selected {
-        Some(NodeKey::Schema(conn, schema)) => Some((*conn, schema.clone())),
-        Some(NodeKey::Table { conn, schema, .. }) => Some((*conn, schema.clone())),
-        Some(NodeKey::Column { conn, schema, .. }) => Some((*conn, schema.clone())),
-        _ => None,
-    };
-    let active_tab_id = *active_tab;
-    ui.menu_bar().children(|ui| {
-        ui.menu("文件").children(|ui| {
-            if ui.menu_item("新建连接…").icon(IconName::Plus).clicked() {
-                actions.push(Action::NewConnection);
-            }
-            if ui.menu_item("新建查询").icon(IconName::Terminal).clicked() {
-                actions.push(Action::NewQueryTab(conn_id));
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item("关闭标签页")
-                .disabled(active_tab_id.is_none())
-                .clicked()
-            {
-                if let Some(id) = active_tab_id {
-                    actions.push(Action::CloseTab(id));
-                }
-            }
-            ui.menu_separator();
-            if ui.menu_item("退出").clicked() {
-                ui.quit();
-            }
-        });
-        ui.menu("连接").children(|ui| {
-            if let Some(id) = conn_id {
-                let state = connections.iter().find(|c| c.cfg.id == id);
-                let ready = state.is_some_and(|c| c.status.is_ready());
-                let connected = state.is_some_and(|c| c.worker.is_some());
-                if ui.menu_item("连接").disabled(connected).clicked() {
-                    actions.push(Action::Connect(id));
-                }
-                if ui.menu_item("断开").disabled(!connected).clicked() {
-                    actions.push(Action::Disconnect(id));
-                }
-                if ui.menu_item("刷新对象树").clicked() {
-                    actions.push(Action::RefreshConnection(id));
-                }
-                ui.menu_separator();
-                if ui.menu_item("编辑连接…").clicked() {
-                    actions.push(Action::EditConnection(id));
-                }
-                if ui.menu_item("删除连接…").danger().clicked() {
-                    actions.push(Action::AskDeleteConnection(id));
-                }
-                let _ = ready;
-            } else {
-                ui.menu_item("还没有连接").disabled(true);
-            }
-        });
-        ui.menu("表").children(|ui| {
-            if ui
-                .menu_item("新建表…")
-                .icon(IconName::Plus)
-                .disabled(schema_id.is_none())
-                .clicked()
-            {
-                if let Some((conn, schema)) = schema_id.clone() {
-                    actions.push(Action::NewTable(conn, schema));
-                }
-            }
-            ui.menu_separator();
-            let Some((conn, schema, table, column)) = target.clone() else {
-                ui.menu_item("先在左侧选择一张表").disabled(true);
-                return;
-            };
-            if ui.menu_item("打开数据").icon(IconName::Table).clicked() {
-                actions.push(Action::OpenTable(conn, schema.clone(), table.clone()));
-            }
-            if ui
-                .menu_item("生成 SELECT")
-                .icon(IconName::Terminal)
-                .clicked()
-            {
-                actions.push(Action::GenerateSelect(conn, schema.clone(), table.clone()));
-            }
-            ui.menu_separator();
-            if ui.menu_item("添加列…").clicked() {
-                actions.push(Action::OpenAddColumn(conn, schema.clone(), table.clone()));
-            }
-            if ui
-                .menu_item("删除该列…")
-                .danger()
-                .disabled(column.is_none())
-                .clicked()
-            {
-                if let Some(column) = column.clone() {
-                    actions.push(Action::AskDropColumn(
-                        conn,
-                        schema.clone(),
-                        table.clone(),
-                        column,
-                    ));
-                }
-            }
-            if ui.menu_item("重命名表…").clicked() {
-                actions.push(Action::OpenRenameTable(conn, schema.clone(), table.clone()));
-            }
-            if ui.menu_item("清空表…").danger().clicked() {
-                actions.push(Action::AskTruncateTable(
-                    conn,
-                    schema.clone(),
-                    table.clone(),
-                ));
-            }
-            if ui.menu_item("删除表…").danger().clicked() {
-                actions.push(Action::AskDropTable(conn, schema.clone(), table.clone()));
-            }
-            ui.menu_separator();
-            if ui.menu_item("查看建表 SQL").clicked() {
-                actions.push(Action::ShowDdl(conn, schema, table));
-            }
-        });
-        ui.menu("查询").children(|ui| {
-            if ui
-                .menu_item("执行")
-                .disabled(active_tab_id.is_none())
-                .clicked()
-            {
-                if let Some(id) = active_tab_id {
-                    actions.push(Action::RunTab(id));
-                }
-            }
-            if ui
-                .menu_item("刷新结果")
-                .disabled(active_tab_id.is_none())
-                .clicked()
-            {
-                if let Some(id) = active_tab_id {
-                    actions.push(Action::RefreshTab(id));
-                }
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item("导出为 CSV…")
-                .icon(IconName::Download)
-                .disabled(active_tab_id.is_none())
-                .clicked()
-            {
-                if let Some(id) = active_tab_id {
-                    actions.push(Action::ExportTab(id));
-                }
-            }
-            ui.menu_separator();
-            if ui.menu_item("SQL 历史").icon(IconName::History).clicked() {
-                actions.push(Action::ToggleHistory);
-            }
-        });
-        ui.menu("视图").children(|ui| {
-            if ui
-                .menu_item(if *show_inspector {
-                    "隐藏属性面板"
-                } else {
-                    "显示属性面板"
-                })
-                .icon(IconName::PanelRight)
-                .clicked()
-            {
-                actions.push(Action::ToggleInspector);
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item("浅色")
-                .checked(matches!(appearance, Appearance::Light))
-                .clicked()
-            {
-                actions.push(Action::SetAppearance(Some(false)));
-            }
-            if ui
-                .menu_item("深色")
-                .checked(matches!(appearance, Appearance::Dark))
-                .clicked()
-            {
-                actions.push(Action::SetAppearance(Some(true)));
-            }
-            if ui
-                .menu_item("跟随系统")
-                .checked(matches!(appearance, Appearance::System))
-                .clicked()
-            {
-                actions.push(Action::SetAppearance(None));
-            }
-        });
-        ui.menu("帮助").children(|ui| {
-            if ui.menu_item("关于 RustDB Studio").clicked() {
-                actions.push(Action::ShowAbout);
-            }
-        });
-    });
-}
 
 /// 自绘标题栏：窗口按钮、拖动区域与常用操作都在这一行，省掉系统标题栏。
 fn title_bar(
@@ -442,6 +285,9 @@ fn title_bar(
                     ConnStatus::Disconnected => {
                         ui.badge("未连接");
                     }
+                }
+                if conn.cfg.read_only {
+                    ui.badge("只读").warning().icon(IconName::Lock);
                 }
             }
             ui.spacer();
@@ -508,6 +354,77 @@ fn title_bar(
             {
                 actions.push(Action::ToggleInspector);
             }
+            let settings = ui
+                .button("")
+                .icon(IconName::Settings)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip("设置")
+                .response();
+            ui.dropdown_menu(&settings).children(|ui| {
+                ui.menu_label("外观");
+                if ui
+                    .menu_item("浅色")
+                    .checked(matches!(appearance, Appearance::Light))
+                    .clicked()
+                {
+                    actions.push(Action::SetAppearance(Some(false)));
+                }
+                if ui
+                    .menu_item("深色")
+                    .checked(matches!(appearance, Appearance::Dark))
+                    .clicked()
+                {
+                    actions.push(Action::SetAppearance(Some(true)));
+                }
+                if ui
+                    .menu_item("跟随系统")
+                    .checked(matches!(appearance, Appearance::System))
+                    .clicked()
+                {
+                    actions.push(Action::SetAppearance(None));
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item("属性面板")
+                    .checked(*show_inspector)
+                    .clicked()
+                {
+                    actions.push(Action::ToggleInspector);
+                }
+                if ui.menu_item("任务面板").clicked() {
+                    actions.push(Action::ToggleTransfers);
+                }
+                if ui.menu_item("SQL 库").clicked() {
+                    actions.push(Action::SetSidebarTab(SidebarTab::Sql));
+                }
+                if ui.menu_item("SQL 历史").clicked() {
+                    actions.push(Action::ToggleHistory);
+                }
+                ui.menu_separator();
+                if ui.menu_item("导入连接…").clicked() {
+                    actions.push(Action::ImportConnections);
+                }
+                if ui.menu_item("导出连接…").clicked() {
+                    actions.push(Action::OpenConnExport);
+                }
+                ui.menu_separator();
+                if ui.menu_item("关于 RustDB Studio").clicked() {
+                    actions.push(Action::ShowAbout);
+                }
+                if ui
+                    .menu_item("GitHub 仓库")
+                    .icon(IconName::ExternalLink)
+                    .clicked()
+                {
+                    actions.push(Action::OpenGithub);
+                }
+                ui.menu_separator();
+                if ui.menu_item("退出").danger().clicked() {
+                    actions.push(Action::Quit);
+                }
+            });
             ui.vertical_separator();
             if ui
                 .button("")
@@ -549,79 +466,176 @@ fn title_bar(
         });
 }
 
+/// 拖动中的连接，放在拖拽载荷里。
+struct DragConn(u64);
+
 fn sidebar(
     ui: &mut Ui<'_>,
     connections: &mut [ConnState],
+    groups: &[ConnGroup],
     selected: &mut Option<NodeKey>,
     expanded: &mut std::collections::BTreeSet<NodeKey>,
     filter: &mut String,
+    sql_folders: &[SqlFolder],
+    sql_snippets: &[SqlSnippet],
+    sql_library_open: &mut bool,
     history: &[HistoryEntry],
     history_open: &mut bool,
+    sidebar_tab: &mut SidebarTab,
     actions: &mut Vec<Action>,
 ) {
     let t = ui.theme();
     let tint = t.background.mix(t.foreground, 0.025);
     ui.container(Style::column().w_fill().h_fill().bg(tint))
         .children(|ui| {
+            ui.container(Style::row().w_fill().px(10).pt(8))
+                .children(|ui| {
+                    ui.segmented(sidebar_tab)
+                        .small()
+                        .w_fill()
+                        .children(|group| {
+                            group.item(SidebarTab::Objects, "对象");
+                            group.item(SidebarTab::Sql, "SQL");
+                        });
+                });
             ui.row()
                 .w_fill()
                 .px(10)
-                .py(8)
-                .gap(6)
+                .py(6)
+                .gap(4)
                 .items_center()
-                .children(|ui| {
-                    ui.text("对象").text_sm().muted();
-                    ui.spacer();
-                    if ui
-                        .button("")
-                        .icon(IconName::Plus)
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .tooltip("新建连接")
-                        .clicked()
-                    {
-                        actions.push(Action::NewConnection);
-                    }
-                    if ui
-                        .button("")
-                        .icon(IconName::Refresh)
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .tooltip("刷新当前连接")
-                        .clicked()
-                    {
-                        let id = selected
-                            .as_ref()
-                            .map(NodeKey::connection)
-                            .or_else(|| connections.first().map(|c| c.cfg.id));
-                        if let Some(id) = id {
-                            actions.push(Action::RefreshConnection(id));
+                .children(|ui| match *sidebar_tab {
+                    SidebarTab::Objects => {
+                        if ui
+                            .button("")
+                            .icon(IconName::Plus)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("新建连接")
+                            .clicked()
+                        {
+                            actions.push(Action::NewConnection);
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::FolderPlus)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("新建目录")
+                            .clicked()
+                        {
+                            let parent = match selected {
+                                Some(NodeKey::Group(id)) => Some(*id),
+                                _ => None,
+                            };
+                            actions.push(Action::NewGroup(parent));
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::Refresh)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("刷新当前连接")
+                            .clicked()
+                        {
+                            let id = selected
+                                .as_ref()
+                                .and_then(NodeKey::connection)
+                                .or_else(|| connections.first().map(|c| c.cfg.id));
+                            if let Some(id) = id {
+                                actions.push(Action::RefreshConnection(id));
+                            }
+                        }
+                        ui.spacer();
+                        if ui
+                            .button("")
+                            .icon(IconName::DownloadLine)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("导入连接…")
+                            .clicked()
+                        {
+                            actions.push(Action::ImportConnections);
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::Download)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("导出连接…")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenConnExport);
                         }
                     }
+                    SidebarTab::Sql => {
+                        if ui
+                            .button("")
+                            .icon(IconName::Plus)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("新建 SQL 片段")
+                            .clicked()
+                        {
+                            actions.push(Action::NewSqlSnippet);
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::FolderPlus)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("新建 SQL 文件夹")
+                            .clicked()
+                        {
+                            actions.push(Action::NewSqlFolder);
+                        }
+                        ui.spacer();
+                    }
                 });
-            ui.container(Style::row().w_fill().px(10).pb(8))
-                .children(|ui| {
-                    ui.text_input(filter).placeholder("筛选表名…").w_fill();
-                });
-            ui.container(Style::column().w_fill().h_fill())
-                .children(|ui| tree_area(ui, connections, selected, expanded, filter, actions));
-            ui.collapsible(format_args!("SQL 历史 ({})", history.len()))
-                .open(history_open)
-                .children(|ui| history_block(ui, history, actions));
+            match *sidebar_tab {
+                SidebarTab::Objects => {
+                    ui.container(Style::row().w_fill().px(10).pb(8))
+                        .children(|ui| {
+                            ui.text_input(filter).placeholder("筛选表名…").w_fill();
+                        });
+                    ui.container(Style::column().w_fill().h_fill())
+                        .children(|ui| {
+                            tree_area(ui, connections, groups, selected, expanded, filter, actions)
+                        });
+                }
+                SidebarTab::Sql => {
+                    ui.scroll().fill().children(|ui| {
+                        ui.collapsible(format_args!("SQL 库 ({})", sql_snippets.len()))
+                            .open(sql_library_open)
+                            .children(|ui| {
+                                sql_library_block(ui, sql_folders, sql_snippets, actions)
+                            });
+                        ui.collapsible(format_args!("SQL 历史 ({})", history.len()))
+                            .open(history_open)
+                            .children(|ui| history_block(ui, history, actions));
+                    });
+                }
+            }
         });
 }
 
 fn tree_area(
     ui: &mut Ui<'_>,
     connections: &mut [ConnState],
+    groups: &[ConnGroup],
     selected: &mut Option<NodeKey>,
     expanded: &mut std::collections::BTreeSet<NodeKey>,
     filter: &mut String,
     actions: &mut Vec<Action>,
 ) {
-    if connections.is_empty() {
+    if connections.is_empty() && groups.is_empty() {
         ui.empty("还没有数据库连接")
             .icon(IconName::Database)
             .description("新建一个连接，开始浏览数据库对象。")
@@ -633,12 +647,97 @@ fn tree_area(
     } else {
         ui.scroll().fill().children(|ui| {
             ui.tree(selected).expanded(expanded).children(|tree| {
+                for group in groups.iter().filter(|group| group.parent.is_none()) {
+                    group_node(tree, groups, connections, group.id, filter, actions, 0);
+                }
                 for conn in connections.iter_mut() {
-                    connection_node(tree, conn, filter, actions);
+                    if conn.cfg.group.is_none() {
+                        connection_node(tree, conn, filter, actions);
+                    }
                 }
             });
+            // 拖动连接时给一个落到根目录的区域。
+            if ui.drag_payload::<DragConn>().is_some() {
+                let (_, response) = ui
+                    .container(Style::row().w_fill().px(10).py(8))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Folder).size(14.0);
+                        ui.text("放到这里移到根目录").text_sm().muted();
+                    });
+                let mut target = ui.drop_target::<DragConn>(&response);
+                if let Some(DragConn(id)) = target.drop() {
+                    actions.push(Action::MoveConnection(id, None));
+                }
+            }
         });
     }
+}
+
+/// 连接目录节点，递归渲染子目录与连接。
+fn group_node(
+    tree: &mut cpui::TreeUi<'_, '_, NodeKey>,
+    groups: &[ConnGroup],
+    connections: &mut [ConnState],
+    id: u64,
+    filter: &str,
+    actions: &mut Vec<Action>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let Some(group) = groups.iter().find(|group| group.id == id) else {
+        return;
+    };
+    let label = group.name.clone();
+    let response = tree
+        .item(NodeKey::Group(id), label)
+        .icon(IconName::Folder)
+        .children(|tree| {
+            for child in groups.iter().filter(|child| child.parent == Some(id)) {
+                group_node(
+                    tree,
+                    groups,
+                    connections,
+                    child.id,
+                    filter,
+                    actions,
+                    depth + 1,
+                );
+            }
+            for conn in connections.iter_mut() {
+                if conn.cfg.group == Some(id) {
+                    connection_node(tree, conn, filter, actions);
+                }
+            }
+        });
+    let mut target = tree.ui().drop_target::<DragConn>(&response);
+    if let Some(DragConn(conn_id)) = target.drop() {
+        actions.push(Action::MoveConnection(conn_id, Some(id)));
+    }
+    tree.ui().context_menu(&response).children(|ui| {
+        if ui
+            .menu_item("在此目录中新建连接…")
+            .icon(IconName::Plus)
+            .clicked()
+        {
+            actions.push(Action::NewConnectionInGroup(Some(id)));
+        }
+        if ui
+            .menu_item("新建子目录…")
+            .icon(IconName::FolderPlus)
+            .clicked()
+        {
+            actions.push(Action::NewGroup(Some(id)));
+        }
+        ui.menu_separator();
+        if ui.menu_item("重命名目录…").clicked() {
+            actions.push(Action::RenameGroup(id));
+        }
+        if ui.menu_item("删除目录…").danger().clicked() {
+            actions.push(Action::AskDeleteGroup(id));
+        }
+    });
 }
 
 fn connection_node(
@@ -648,56 +747,41 @@ fn connection_node(
     actions: &mut Vec<Action>,
 ) {
     let id = conn.cfg.id;
+    let lock = if conn.cfg.read_only { " · 只读" } else { "" };
     let label = match &conn.status {
-        ConnStatus::Disconnected => conn.cfg.name.clone(),
-        ConnStatus::Connecting => format!("{} · 连接中…", conn.cfg.name),
-        ConnStatus::Ready => conn.cfg.name.clone(),
-        ConnStatus::Error(_) => format!("{} · 连接失败", conn.cfg.name),
+        ConnStatus::Disconnected => format!("{}{lock}", conn.cfg.name),
+        ConnStatus::Connecting => format!("{} · 连接中…{lock}", conn.cfg.name),
+        ConnStatus::Ready => format!("● {}{lock}", conn.cfg.name),
+        ConnStatus::Error(_) => format!("{} · 连接失败{lock}", conn.cfg.name),
     };
-    let response = tree
+    let item = tree
         .item(NodeKey::Connection(id), label)
-        .icon(IconName::Database)
-        .children(|tree| match &conn.status {
-            ConnStatus::Ready => {
-                if conn.schemas_loaded {
-                    if conn.schemas.is_empty() {
-                        tree.item(
-                            NodeKey::Schema(id, String::from("\u{1}empty")),
-                            "（无对象）",
-                        )
-                        .show();
-                    } else {
-                        for schema in conn.schemas.clone() {
-                            schema_node(tree, conn, &schema, filter, actions);
-                        }
-                    }
+        .icon(conn.cfg.kind.icon());
+    // 没连上时保持叶子行，连接失败的原因在右侧属性面板与状态栏里看。
+    let response = if conn.status.is_ready() {
+        item.children(|tree| {
+            if conn.schemas_loaded {
+                if conn.schemas.is_empty() {
+                    tree.item(
+                        NodeKey::Schema(id, String::from("\u{1}empty")),
+                        "（无对象）",
+                    )
+                    .show();
                 } else {
-                    conn.request_schemas();
-                    tree.item(NodeKey::Schema(id, String::from("\u{1}loading")), "加载中…")
-                        .icon(IconName::Refresh)
-                        .show();
+                    for schema in conn.schemas.clone() {
+                        schema_node(tree, conn, &schema, filter, actions);
+                    }
                 }
-            }
-            ConnStatus::Connecting => {
-                tree.item(
-                    NodeKey::Schema(id, String::from("\u{1}connecting")),
-                    "正在连接…",
-                )
-                .icon(IconName::Refresh)
-                .show();
-            }
-            ConnStatus::Error(message) => {
-                tree.item(
-                    NodeKey::Schema(id, String::from("\u{1}error")),
-                    format!("连接失败：{message}"),
-                )
-                .show();
-            }
-            ConnStatus::Disconnected => {
-                tree.item(NodeKey::Schema(id, String::from("\u{1}offline")), "未连接")
+            } else {
+                conn.request_schemas();
+                tree.item(NodeKey::Schema(id, String::from("\u{1}loading")), "加载中…")
+                    .icon(IconName::Refresh)
                     .show();
             }
-        });
+        })
+    } else {
+        item.show()
+    };
     if response.submitted() {
         if conn.status.is_ready() {
             actions.push(Action::NewQueryTab(Some(id)));
@@ -705,9 +789,25 @@ fn connection_node(
             actions.push(Action::Connect(id));
         }
     }
+    // 按住连接节点拖动：放到目录换目录，放到另一条连接上调整顺序。
+    tree.ui().drag_source(&response, || DragConn(id));
+    let mut target = tree.ui().drop_target::<DragConn>(&response);
+    let after = target
+        .pointer_relative()
+        .is_some_and(|(_, ry)| ry > 0.5);
+    if let Some(DragConn(dragged)) = target.drop() {
+        actions.push(Action::MoveConnectionBeside(dragged, id, after));
+    }
     tree.ui().context_menu(&response).children(|ui| {
         if ui.menu_item("新建查询").icon(IconName::Terminal).clicked() {
             actions.push(Action::NewQueryTab(Some(id)));
+        }
+        if ui
+            .menu_item("新建数据库…")
+            .icon(IconName::Plus)
+            .clicked()
+        {
+            actions.push(Action::NewDatabase(id));
         }
         let connected = conn.worker.is_some();
         if ui.menu_item("连接").disabled(connected).clicked() {
@@ -720,8 +820,34 @@ fn connection_node(
             actions.push(Action::RefreshConnection(id));
         }
         ui.menu_separator();
+        if ui
+            .menu_item("状态与详情…")
+            .icon(IconName::Info)
+            .clicked()
+        {
+            actions.push(Action::ShowServerInfo(id));
+        }
+        ui.menu_separator();
+        if ui.menu_item("上移").clicked() {
+            actions.push(Action::MoveConnectionUp(id));
+        }
+        if ui.menu_item("下移").clicked() {
+            actions.push(Action::MoveConnectionDown(id));
+        }
+        ui.menu_separator();
         if ui.menu_item("编辑连接…").clicked() {
             actions.push(Action::EditConnection(id));
+        }
+        if ui.menu_item("复制连接").icon(IconName::Copy).clicked() {
+            actions.push(Action::DuplicateConnection(id));
+        }
+        if ui
+            .menu_item("删除数据库…")
+            .danger()
+            .disabled(conn.cfg.database.is_empty())
+            .clicked()
+        {
+            actions.push(Action::AskDropDatabase(id, conn.cfg.database.clone()));
         }
         if ui.menu_item("删除连接…").danger().clicked() {
             actions.push(Action::AskDeleteConnection(id));
@@ -737,6 +863,7 @@ fn schema_node(
     actions: &mut Vec<Action>,
 ) {
     let id = conn.cfg.id;
+    let kind = conn.cfg.kind;
     let key = NodeKey::Schema(id, schema.to_string());
     let response = tree
         .item(key, schema.to_string())
@@ -795,6 +922,12 @@ fn schema_node(
         }
         if ui.menu_item("新建查询").clicked() {
             actions.push(Action::NewQueryTab(Some(id)));
+        }
+        if matches!(kind.driver(), DbDriver::MySql | DbDriver::ClickHouse) {
+            ui.menu_separator();
+            if ui.menu_item("删除此数据库…").danger().clicked() {
+                actions.push(Action::AskDropDatabase(id, schema.to_string()));
+            }
         }
     });
 }
@@ -914,6 +1047,13 @@ fn table_node(
             actions.push(Action::CopyText(table.name.clone()));
         }
         ui.menu_separator();
+        if ui.menu_item("表设计器…").icon(IconName::Settings).clicked() {
+            actions.push(Action::OpenTableDesigner(
+                id,
+                schema.to_string(),
+                table.name.clone(),
+            ));
+        }
         if ui.menu_item("添加列…").clicked() {
             actions.push(Action::OpenAddColumn(
                 id,
@@ -1006,15 +1146,156 @@ fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], actions: &mut Vec<Ac
     });
 }
 
+fn sql_library_block(
+    ui: &mut Ui<'_>,
+    folders: &[SqlFolder],
+    snippets: &[SqlSnippet],
+    actions: &mut Vec<Action>,
+) {
+    ui.row().w_fill().px(10).pb(4).gap(4).children(|ui| {
+        if ui
+            .button("")
+            .icon(IconName::Plus)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("新建 SQL 片段")
+            .clicked()
+        {
+            actions.push(Action::NewSqlSnippet);
+        }
+        if ui
+            .button("")
+            .icon(IconName::FolderPlus)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("新建文件夹")
+            .clicked()
+        {
+            actions.push(Action::NewSqlFolder);
+        }
+    });
+    if snippets.is_empty() && folders.is_empty() {
+        ui.container(Style::default().w_fill().px(10).pb(8))
+            .children(|ui| {
+                ui.text("把常用 SQL 保存到这里").muted().text_sm();
+            });
+        return;
+    }
+    ui.scroll().w_fill().max_h(220).children(|ui| {
+        for snippet in snippets.iter().filter(|item| item.folder.is_none()) {
+            snippet_row(ui, snippet, actions);
+        }
+        for folder in folders {
+            ui.container(Style::default().w_fill().px(10).pt(4)).children(|ui| {
+                ui.text(format_args!("{} /", folder.name))
+                    .muted()
+                    .text_sm();
+            });
+            for snippet in snippets.iter().filter(|item| item.folder == Some(folder.id)) {
+                snippet_row(ui, snippet, actions);
+            }
+        }
+    });
+}
+
+fn snippet_row(ui: &mut Ui<'_>, snippet: &SqlSnippet, actions: &mut Vec<Action>) {
+    ui.row().w_fill().px(10).gap(2).children(|ui| {
+        if ui
+            .button(snippet.name.clone())
+            .ghost()
+            .small()
+            .icon(IconName::FileCode)
+            .tooltip(snippet.sql.clone())
+            .clicked()
+        {
+            actions.push(Action::OpenSnippet(snippet.id));
+        }
+        if ui
+            .button("")
+            .icon(IconName::Trash)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("从 SQL 库删除")
+            .clicked()
+        {
+            actions.push(Action::DeleteSnippet(snippet.id));
+        }
+    });
+}
+
+fn sql_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut Option<SqlDraft>,
+    folders: &[SqlFolder],
+    actions: &mut Vec<Action>,
+) {
+    let Some(draft) = state.as_mut() else {
+        return;
+    };
+    let title = if draft.folder_only {
+        "新建 SQL 文件夹"
+    } else if draft.id.is_some() {
+        "编辑 SQL 片段"
+    } else {
+        "保存到 SQL 库"
+    };
+    let _closed = ui.dialog("sql").title(title).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.form().children(|ui| {
+                ui.field("名称").children(|ui| {
+                    ui.text_input(&mut draft.name).w_fill();
+                });
+                ui.field("文件夹").children(|ui| {
+                    let mut options: Vec<(Option<u64>, String)> =
+                        vec![(None, String::from("（不分类）"))];
+                    for folder in folders {
+                        options.push((Some(folder.id), folder.name.clone()));
+                    }
+                    ui.select(&mut draft.folder, &options).w_fill();
+                });
+            });
+            if !draft.folder_only {
+                ui.field("SQL").children(|ui| {
+                    ui.text_input(&mut draft.sql)
+                        .multiline(8)
+                        .mono()
+                        .w_fill();
+                });
+            }
+            if let Some(error) = &draft.error {
+                ui.alert(error.clone()).danger();
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("sql");
+                }
+                if ui.button("保存").primary().clicked() {
+                    actions.push(Action::SaveSqlDraft);
+                }
+            });
+        });
+    });
+    if ui.dialog_dismissed("sql") {
+        *state = None;
+    }
+}
+
 fn workspace(
     ui: &mut Ui<'_>,
     connections: &mut [ConnState],
+    groups: &[ConnGroup],
     tabs: &mut [Tab],
     active_tab: &mut Option<u64>,
     selected: &mut Option<NodeKey>,
     show_inspector: &mut bool,
     inspector_width: &mut f32,
     editor_height: &mut f32,
+    row_edit: &mut Option<RowEdit>,
+    completion: &mut Option<Completion>,
+    completion_kick: &mut bool,
     actions: &mut Vec<Action>,
 ) {
     if *show_inspector {
@@ -1023,10 +1304,32 @@ fn workspace(
             .min(220.0)
             .max(520.0)
             .min_rest(460.0)
-            .first(|ui| main_area(ui, connections, tabs, active_tab, editor_height, actions))
-            .second(|ui| inspector(ui, connections, selected, tabs, active_tab, actions));
+            .first(|ui| {
+                main_area(
+                    ui,
+                    connections,
+                    tabs,
+                    active_tab,
+                    editor_height,
+                    row_edit,
+                    completion,
+                    completion_kick,
+                    actions,
+                )
+            })
+            .second(|ui| inspector(ui, connections, groups, selected, tabs, active_tab, actions));
     } else {
-        main_area(ui, connections, tabs, active_tab, editor_height, actions);
+        main_area(
+            ui,
+            connections,
+            tabs,
+            active_tab,
+            editor_height,
+            row_edit,
+            completion,
+            completion_kick,
+            actions,
+        );
     }
 }
 
@@ -1036,6 +1339,9 @@ fn main_area(
     tabs: &mut [Tab],
     active_tab: &mut Option<u64>,
     editor_height: &mut f32,
+    row_edit: &mut Option<RowEdit>,
+    completion: &mut Option<Completion>,
+    completion_kick: &mut bool,
     actions: &mut Vec<Action>,
 ) {
     ui.column().w_fill().h_fill().children(|ui| {
@@ -1046,7 +1352,16 @@ fn main_area(
         tab_bar(ui, tabs, active_tab, actions);
         let active = *active_tab;
         if let Some(tab) = tabs.iter_mut().find(|t| Some(t.id) == active) {
-            tab_body(ui, tab, connections, editor_height, actions);
+            tab_body(
+                ui,
+                tab,
+                connections,
+                editor_height,
+                row_edit,
+                completion,
+                completion_kick,
+                actions,
+            );
         } else {
             welcome(ui, actions);
         }
@@ -1056,7 +1371,9 @@ fn main_area(
 fn welcome(ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
     ui.empty("RustDB Studio")
         .icon(IconName::Database)
-        .description("连接 SQLite、MySQL 或 PostgreSQL，浏览对象树，编写并执行 SQL。")
+        .description(
+            "连接 SQLite、DuckDB、MySQL、MariaDB、TiDB、OceanBase、PostgreSQL、Kingbase、openGauss、GaussDB、SQL Server、ClickHouse，浏览对象树，编写并执行 SQL。",
+        )
         .children(|ui| {
             ui.column().gap(10).children(|ui| {
                 ui.row().gap(8).children(|ui| {
@@ -1082,8 +1399,8 @@ fn welcome(ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
                     ui.text("执行").muted().text_sm();
                     ui.kbd("Ctrl+T");
                     ui.text("新建查询").muted().text_sm();
-                    ui.kbd("Ctrl+W");
-                    ui.text("关闭标签页").muted().text_sm();
+                    ui.kbd("Ctrl+S");
+                    ui.text("保存").muted().text_sm();
                     ui.kbd("F5");
                     ui.text("刷新").muted().text_sm();
                 });
@@ -1095,7 +1412,23 @@ fn tab_bar(ui: &mut Ui<'_>, tabs: &[Tab], active_tab: &mut Option<u64>, actions:
     let list: Vec<(u64, String)> = tabs.iter().map(|t| (t.id, t.title.clone())).collect();
     let mut active = (*active_tab).unwrap_or(tabs[0].id);
     let mut closed = None;
-    ui.tabs(&mut active, &list).closable(&mut closed);
+    let response = ui.tabs(&mut active, &list).closable(&mut closed).response();
+    // 标签栏上右键也能批量关闭。
+    ui.context_menu(&response).children(|ui| {
+        if ui.menu_item("关闭当前").clicked() {
+            actions.push(Action::CloseTab(active));
+        }
+        if ui.menu_item("关闭其他").clicked() {
+            actions.push(Action::CloseOtherTabs(active));
+        }
+        if ui.menu_item("关闭右侧").clicked() {
+            actions.push(Action::CloseTabsAfter(active));
+        }
+        ui.menu_separator();
+        if ui.menu_item("关闭全部").danger().clicked() {
+            actions.push(Action::CloseAllTabs);
+        }
+    });
     *active_tab = Some(active);
     if let Some(id) = closed {
         actions.push(Action::CloseTab(id));
@@ -1107,6 +1440,9 @@ fn tab_body(
     tab: &mut Tab,
     connections: &mut [ConnState],
     editor_height: &mut f32,
+    row_edit: &mut Option<RowEdit>,
+    completion: &mut Option<Completion>,
+    completion_kick: &mut bool,
     actions: &mut Vec<Action>,
 ) {
     let kind = tab
@@ -1122,10 +1458,15 @@ fn tab_body(
                 .min(90.0)
                 .max(720.0)
                 .min_rest(140.0)
-                .first(|ui| editor(ui, tab))
-                .second(|ui| results(ui, tab, kind, actions));
+                .first(|ui| {
+                    let conn = tab
+                        .conn
+                        .and_then(|id| connections.iter_mut().find(|c| c.cfg.id == id));
+                    editor(ui, tab, conn, completion, completion_kick)
+                })
+                .second(|ui| results(ui, tab, kind, row_edit, actions));
         }
-        TabKind::Table => results(ui, tab, kind, actions),
+        TabKind::Table => results(ui, tab, kind, row_edit, actions),
     }
 }
 
@@ -1136,14 +1477,23 @@ fn tab_toolbar(
     actions: &mut Vec<Action>,
 ) {
     let id = tab.id;
+    let read_only = tab
+        .conn
+        .and_then(|id| connections.iter().find(|c| c.cfg.id == id))
+        .is_some_and(|c| c.cfg.read_only);
     let t = ui.theme();
+    let bar_bg = if read_only {
+        t.background.mix(t.warning, 0.14)
+    } else {
+        t.background
+    };
     ui.row()
         .w_fill()
         .px(10)
         .py(6)
         .gap(8)
         .items_center()
-        .bg(t.background)
+        .bg(bar_bg)
         .children(|ui| {
             match tab.kind {
                 TabKind::Query => {
@@ -1177,6 +1527,9 @@ fn tab_toolbar(
                         .w_fill();
                     });
                     ui.text("行").muted().text_sm();
+                    if read_only {
+                        ui.badge("只读连接").warning().icon(IconName::Lock);
+                    }
                 }
                 TabKind::Table => {
                     if let Some((schema, table)) = &tab.object {
@@ -1186,6 +1539,9 @@ fn tab_toolbar(
                             ui.item(schema);
                             ui.current(table);
                         });
+                    }
+                    if read_only {
+                        ui.badge("只读连接").warning().icon(IconName::Lock);
                     }
                     if ui
                         .button("")
@@ -1206,7 +1562,7 @@ fn tab_toolbar(
                         .small()
                         .icon_only()
                         .tooltip("插入新行")
-                        .disabled(tab.running)
+                        .disabled(tab.running || read_only)
                         .clicked()
                     {
                         actions.push(Action::InsertRow(id));
@@ -1217,12 +1573,12 @@ fn tab_toolbar(
                         .ghost()
                         .small()
                         .icon_only()
-                        .tooltip("编辑选中的行")
-                        .disabled(tab.running || tab.selected_rows.is_empty())
+                        .tooltip("行内编辑选中的行")
+                        .disabled(tab.running || read_only || tab.selected_rows.is_empty())
                         .clicked()
                     {
                         if let Some(row) = tab.selected_rows.iter().next().copied() {
-                            actions.push(Action::EditRow(id, row));
+                            actions.push(Action::BeginRowEdit(id, row));
                         }
                     }
                     if ui
@@ -1232,7 +1588,7 @@ fn tab_toolbar(
                         .small()
                         .icon_only()
                         .tooltip("删除选中的行")
-                        .disabled(tab.running || tab.selected_rows.is_empty())
+                        .disabled(tab.running || read_only || tab.selected_rows.is_empty())
                         .clicked()
                     {
                         actions.push(Action::AskDeleteRows(id));
@@ -1251,6 +1607,20 @@ fn tab_toolbar(
                             actions.push(Action::GenerateSelect(conn, schema, table));
                         }
                     }
+                    if ui
+                        .button("")
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("表设计器：修改列结构")
+                        .clicked()
+                    {
+                        if let (Some(conn), Some((schema, table))) = (tab.conn, tab.object.clone())
+                        {
+                            actions.push(Action::OpenTableDesigner(conn, schema, table));
+                        }
+                    }
                 }
             }
             ui.spacer();
@@ -1263,42 +1633,505 @@ fn tab_toolbar(
                     .muted()
                     .text_sm();
             }
-            if ui
-                .button("导出 CSV")
-                .small()
-                .outline()
-                .icon(IconName::Download)
-                .disabled(tab.result.is_none())
-                .clicked()
-            {
-                actions.push(Action::ExportTab(id));
+            if tab.kind == TabKind::Table {
+                if let (Some(conn), Some((schema, table))) = (tab.conn, tab.object.clone()) {
+                    if ui
+                        .button("导入")
+                        .small()
+                        .outline()
+                        .icon(IconName::DownloadLine)
+                        .tooltip("从 CSV / JSON 文件导入数据")
+                        .clicked()
+                    {
+                        actions.push(Action::ImportTab(id));
+                    }
+                    if ui
+                        .button("复制到")
+                        .small()
+                        .outline()
+                        .icon(IconName::Copy)
+                        .tooltip("把整张表复制到其他连接")
+                        .clicked()
+                    {
+                        actions.push(Action::CopyTable(conn, schema, table));
+                    }
+                }
             }
+            if tab.kind == TabKind::Query
+                && ui
+                    .button("")
+                    .icon(IconName::Bookmark)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip("保存当前 SQL 到库")
+                    .clicked()
+            {
+                actions.push(Action::SaveCurrentSql(id));
+            }
+            if tab.result.is_some() {
+                let export = ui
+                    .button("导出")
+                    .small()
+                    .outline()
+                    .icon(IconName::Download)
+                    .tooltip("导出当前结果")
+                    .response();
+                ui.dropdown_menu(&export).children(|ui| {
+                    for format in [ExportFormat::Csv, ExportFormat::Json, ExportFormat::Sql] {
+                        if ui
+                            .menu_item(format!("导出为 {}…", format.label()))
+                            .clicked()
+                        {
+                            actions.push(Action::ExportTabAs(id, format));
+                        }
+                    }
+                });
+            } else {
+                ui.button("导出")
+                    .small()
+                    .outline()
+                    .icon(IconName::Download)
+                    .disabled(true);
+            }
+            let more = ui
+                .button("")
+                .icon(IconName::More)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip("批量关闭标签页")
+                .response();
+            ui.dropdown_menu(&more).children(|ui| {
+                if ui.menu_item("关闭当前").clicked() {
+                    actions.push(Action::CloseTab(id));
+                }
+                if ui.menu_item("关闭其他").clicked() {
+                    actions.push(Action::CloseOtherTabs(id));
+                }
+                if ui.menu_item("关闭右侧").clicked() {
+                    actions.push(Action::CloseTabsAfter(id));
+                }
+                ui.menu_separator();
+                if ui.menu_item("关闭全部").danger().clicked() {
+                    actions.push(Action::CloseAllTabs);
+                }
+            });
         });
 }
 
-fn editor(ui: &mut Ui<'_>, tab: &mut Tab) {
-    let t = ui.theme();
-    ui.container(
-        Style::column()
-            .w_fill()
-            .h_fill()
-            .bg(t.background)
-            .px(10)
-            .py(6),
-    )
-    .children(|ui| {
-        ui.text_input(&mut tab.sql)
-            .multiline(12)
-            .mono()
-            .no_wrap()
-            .h_fill()
-            .placeholder("在这里输入 SQL，Ctrl+Enter 执行");
-    });
-}
-
-fn results(ui: &mut Ui<'_>, tab: &mut Tab, kind: DbKind, actions: &mut Vec<Action>) {
+fn editor(
+    ui: &mut Ui<'_>,
+    tab: &mut Tab,
+    mut conn: Option<&mut ConnState>,
+    completion: &mut Option<Completion>,
+    kick: &mut bool,
+) {
     let id = tab.id;
     let t = ui.theme();
+
+    // 上一帧写回的补全文本，在这一帧补一次重绘请求，结果立刻显示。
+    if std::mem::take(kick) {
+        ui.request_repaint();
+        // 布局在下一趟才落定，再排一帧。
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
+
+    // 补全弹层要先于输入框取走上下键、Enter、Tab 与 Esc，否则会被输入框消费掉。
+    let mut accepted = false;
+    let mut picked_by_click: Option<usize> = None;
+    let mut accept: Option<String> = None;
+    let run_shortcut = command_enter(ui);
+    if let Some(state) = completion
+        .as_mut()
+        .filter(|c| c.tab == id && !c.items.is_empty())
+    {
+        if ui.take_key(Key::Escape) {
+            state.suppressed = true;
+            state.items.clear();
+        } else {
+            let count = state.items.len();
+            if ui.take_key(Key::Down) {
+                state.pick = (state.pick + 1) % count;
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+            if ui.take_key(Key::Up) {
+                state.pick = (state.pick + count - 1) % count;
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+            if !run_shortcut && (ui.take_key(Key::Enter) || ui.take_key(Key::Tab)) {
+                accept = state.items.get(state.pick).map(|(text, _)| text.clone());
+            }
+        }
+    }
+
+    let placeholder = "在这里输入 SQL，Ctrl+Enter 执行；输入关键字、表名或字段名会有提示";
+    let input = ui
+        .container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .bg(t.background)
+                .px(10)
+                .py(6),
+        )
+        .children(|ui| {
+            ui.text_input(&mut tab.sql)
+                .multiline(12)
+                .mono()
+                .no_wrap()
+                .h_fill()
+                .placeholder(placeholder)
+                .response()
+        });
+
+    // 候选写回文本：走输入框自己的替换，光标跟上，并在下一帧补一次重绘。
+    if let (Some(text), Some(state)) = (accept, completion.as_ref()) {
+        let range = state.start..state.end.min(tab.sql.len());
+        let caret = range.start + text.len();
+        ui.replace_text(&input, range, &text);
+        ui.select_text(&input, caret..caret);
+        ui.request_repaint_after(Duration::from_millis(16));
+        *kick = true;
+        accepted = true;
+    }
+    if accepted {
+        *completion = None;
+    }
+
+    let selection = ui.text_selection(&input).filter(|_| input.focused());
+
+    match selection {
+        Some(selection) if !accepted => {
+            let caret = selection.caret;
+            let text = &tab.sql[..caret];
+            let (word_start, word) = word_at(text);
+            let raw = word.rsplit('.').next().unwrap_or(word);
+            let segment = raw.trim_start_matches(['"', '`']);
+            let segment_start = caret - segment.len();
+            let owner = (segment_start > word_start).then(|| &text[word_start..segment_start - 1]);
+            let minimum = if owner.is_some() { 1 } else { 2 };
+            let suppressed = completion.as_ref().is_some_and(|state| {
+                state.tab == id
+                    && state.suppressed
+                    && state.word == word
+                    && state.start == segment_start
+            });
+            let blank = selection.caret != selection.anchor
+                || segment.len() < minimum
+                || in_literal_or_comment(text, caret);
+            let items = if blank || suppressed {
+                Vec::new()
+            } else {
+                if let (Some(owner), Some(conn)) = (owner, conn.as_deref_mut()) {
+                    load_columns(conn, owner);
+                }
+                sql_candidates(conn.as_deref(), segment, owner)
+            };
+            let pick = match completion.as_ref() {
+                Some(state) if state.start == segment_start && state.word == word => {
+                    state.pick.min(items.len().saturating_sub(1))
+                }
+                _ => 0,
+            };
+            *completion = Some(Completion {
+                tab: id,
+                start: segment_start,
+                end: caret,
+                word: word.to_string(),
+                pick,
+                items,
+                suppressed,
+            });
+
+            // 在光标下方画出候选列表。
+            if let Some(state) = completion.as_ref().filter(|c| !c.items.is_empty()) {
+                let items = state.items.clone();
+                let pick = state.pick;
+                let at = Place::At(
+                    selection.caret_rect.x,
+                    selection.caret_rect.y + selection.caret_rect.h,
+                );
+                ui.overlay(at)
+                    .w(300.0)
+                    .rounded_md()
+                    .bordered()
+                    .shadow_md()
+                    .bg_surface()
+                    .p(4)
+                    .gap(1)
+                    .children(|ui| {
+                        for (index, (text, detail)) in items.iter().enumerate() {
+                            let label = format!("{text}    {detail}");
+                            let button = ui.button(label);
+                            let button = if index == pick {
+                                button.primary().small()
+                            } else {
+                                button.ghost().small()
+                            };
+                            if button.clicked() {
+                                picked_by_click = Some(index);
+                            }
+                        }
+                    });
+            }
+        }
+        _ => *completion = None,
+    }
+
+    if let Some(index) = picked_by_click {
+        if let Some(state) = completion.as_ref() {
+            if let Some((text, _)) = state.items.get(index).cloned() {
+                let range = state.start..state.end.min(tab.sql.len());
+                let caret = range.start + text.len();
+                ui.replace_text(&input, range, &text);
+                ui.select_text(&input, caret..caret);
+                ui.request_repaint_after(Duration::from_millis(16));
+                *kick = true;
+            }
+        }
+        *completion = None;
+    }
+}
+
+/// 光标前正在输入的词：由字母、数字、下划线和点组成。
+fn word_at(text: &str) -> (usize, &str) {
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '"' || ch == '`' {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    (start, &text[start..])
+}
+
+/// 用到某张表的字段时，先把它的列读进来。
+fn load_columns(conn: &mut ConnState, table: &str) {
+    if conn.columns.keys().any(|(_, name)| name == table) {
+        return;
+    }
+    let schema = conn
+        .tables
+        .iter()
+        .find(|(_, tables)| tables.iter().any(|entry| entry.name == table))
+        .map(|(schema, _)| schema.clone());
+    if let Some(schema) = schema {
+        conn.request_columns(&schema, table);
+    }
+}
+
+/// 光标是否在字符串或注释里，那里不做补全。
+fn in_literal_or_comment(text: &str, caret: usize) -> bool {
+    let mut chars = text[..caret.min(text.len())].chars().peekable();
+    let (mut quote, mut block, mut line) = (false, false, false);
+    while let Some(ch) = chars.next() {
+        if line {
+            if ch == '\n' {
+                line = false;
+            }
+        } else if block {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                block = false;
+            }
+        } else if quote {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    quote = false;
+                }
+            }
+        } else if ch == '\'' {
+            quote = true;
+        } else if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            line = true;
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            block = true;
+        }
+    }
+    quote || block || line
+}
+
+/// 常见关键字。
+const SQL_KEYWORDS: &[&str] = &[
+    "select",
+    "from",
+    "where",
+    "and",
+    "or",
+    "not",
+    "null",
+    "is",
+    "in",
+    "like",
+    "between",
+    "exists",
+    "as",
+    "distinct",
+    "group by",
+    "order by",
+    "having",
+    "limit",
+    "offset",
+    "join",
+    "left join",
+    "right join",
+    "inner join",
+    "outer join",
+    "on",
+    "union",
+    "union all",
+    "all",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "insert into",
+    "values",
+    "update",
+    "set",
+    "delete from",
+    "create table",
+    "create view",
+    "create index",
+    "drop table",
+    "drop view",
+    "alter table",
+    "add column",
+    "primary key",
+    "foreign key",
+    "references",
+    "unique",
+    "default",
+    "check",
+    "auto_increment",
+    "begin",
+    "commit",
+    "rollback",
+    "transaction",
+    "explain",
+    "analyze",
+    "with",
+    "pragma",
+    "desc",
+    "describe",
+    "show tables",
+    "asc",
+    "if",
+];
+
+/// 常用函数。
+const SQL_FUNCTIONS: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "coalesce",
+    "cast",
+    "round",
+    "length",
+    "substr",
+    "trim",
+    "upper",
+    "lower",
+    "now",
+    "date",
+    "strftime",
+    "ifnull",
+    "nullif",
+    "abs",
+];
+
+/// 按前缀整理候选：关键字与函数，连接里的 Schema、表、字段。
+fn sql_candidates(
+    conn: Option<&ConnState>,
+    prefix: &str,
+    owner: Option<&str>,
+) -> Vec<(String, String)> {
+    let needle = prefix.to_lowercase();
+    let mut hits: Vec<(u8, String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |rank: u8, text: &str, detail: String| {
+        let lower = text.to_lowercase();
+        if !lower.starts_with(&needle) || lower == needle {
+            return;
+        }
+        if !seen.insert(lower) {
+            return;
+        }
+        hits.push((rank, text.to_string(), detail));
+    };
+
+    match owner {
+        // 表名之后只提示该表的字段。
+        Some(owner) => {
+            if let Some(conn) = conn {
+                for ((_, table), columns) in &conn.columns {
+                    if table != owner {
+                        continue;
+                    }
+                    for column in columns {
+                        push(
+                            2,
+                            &column.name,
+                            format!("{table} · {}", column.data_type),
+                        );
+                    }
+                }
+            }
+        }
+        None => {
+            for keyword in SQL_KEYWORDS {
+                push(0, keyword, String::from("关键字"));
+            }
+            for function in SQL_FUNCTIONS {
+                push(0, function, String::from("函数"));
+            }
+            if let Some(conn) = conn {
+                for schema in &conn.schemas {
+                    push(1, schema, String::from("Schema"));
+                }
+                for (_schema, tables) in &conn.tables {
+                    for table in tables {
+                        let detail = if table.is_view { "视图" } else { "表" };
+                        push(1, &table.name, String::from(detail));
+                    }
+                }
+                for ((_schema, table), columns) in &conn.columns {
+                    for column in columns {
+                        push(2, &column.name, format!("{table} · {}", column.data_type));
+                    }
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.len().cmp(&b.1.len()))
+            .then(a.1.cmp(&b.1))
+    });
+    hits.truncate(8);
+    hits.into_iter().map(|(_, text, detail)| (text, detail)).collect()
+}
+
+fn results(
+    ui: &mut Ui<'_>,
+    tab: &mut Tab,
+    kind: DbKind,
+    row_edit: &mut Option<RowEdit>,
+    actions: &mut Vec<Action>,
+) {
+    let id = tab.id;
+    let t = ui.theme();
+    let editing = row_edit.as_ref().is_some_and(|edit| edit.tab == id);
     ui.column().w_fill().h_fill().children(|ui| {
         ui.row()
             .w_fill()
@@ -1322,6 +2155,19 @@ fn results(ui: &mut Ui<'_>, tab: &mut Tab, kind: DbKind, actions: &mut Vec<Actio
                     if let Some(notice) = &result.notice {
                         ui.text(notice.clone()).text_sm().muted();
                     }
+                }
+                if editing {
+                    ui.badge("行内编辑").primary();
+                    if ui.button("保存").small().primary().clicked() {
+                        actions.push(Action::SaveTab(id));
+                    }
+                    if ui.button("取消").small().outline().clicked() {
+                        actions.push(Action::CancelRowEdit);
+                    }
+                } else if tab.kind == TabKind::Table {
+                    ui.text("双击行内编辑").text_sm().muted();
+                    ui.kbd("Ctrl+S");
+                    ui.text("保存").text_sm().muted();
                 }
                 ui.spacer();
                 if tab.kind == TabKind::Query {
@@ -1358,7 +2204,7 @@ fn results(ui: &mut Ui<'_>, tab: &mut Tab, kind: DbKind, actions: &mut Vec<Actio
         let has_result = tab.result.is_some();
         let affected = tab.result.as_ref().and_then(|result| result.affected_rows);
         if has_grid {
-            grid(ui, tab, kind, actions);
+            grid(ui, tab, kind, row_edit, actions);
         } else if has_result {
             if let Some(affected) = affected {
                 ui.container(Style::column().w_fill().h_fill().center())
@@ -1380,9 +2226,20 @@ fn results(ui: &mut Ui<'_>, tab: &mut Tab, kind: DbKind, actions: &mut Vec<Actio
     });
 }
 
-fn grid(ui: &mut Ui<'_>, tab: &mut Tab, _kind: DbKind, actions: &mut Vec<Action>) {
+fn grid(
+    ui: &mut Ui<'_>,
+    tab: &mut Tab,
+    _kind: DbKind,
+    row_edit: &mut Option<RowEdit>,
+    actions: &mut Vec<Action>,
+) {
     let id = tab.id;
     let is_table = tab.kind == TabKind::Table;
+    let editing = row_edit
+        .as_ref()
+        .filter(|edit| edit.tab == id)
+        .map(|edit| edit.row);
+    let mut cell_commit: Option<(usize, usize)> = None;
     let mut sort: Option<Sort> = tab.sort;
     let mut selected = tab.selected_rows.clone();
     let sort_changed;
@@ -1428,24 +2285,53 @@ fn grid(ui: &mut Ui<'_>, tab: &mut Tab, _kind: DbKind, actions: &mut Vec<Action>
             );
         }
         let rows = result.rows.len();
+        let row_height = if editing.is_some() { 32.0 } else { 24.0 };
+        let theme = ui.theme();
+        let line = theme.border.mix(theme.background, 0.35);
         let table = ui
             .table(&columns, rows)
             .h_fill()
-            .row_height(24)
+            .row_height(row_height)
             .sort(&mut sort)
             .selection(&mut selected)
             .show(|row, index| {
-                row.text(index + 1).muted().text_sm();
+                row.cell(|ui| {
+                    grid_cell(ui, line, Align::End, |ui| {
+                        ui.text(index + 1).muted().text_sm();
+                    });
+                });
                 if let Some(values) = result.rows.get(index) {
-                    for value in values {
-                        match value {
-                            Some(text) => {
-                                row.text(text).mono().text_sm();
+                    if editing == Some(index) {
+                        if let Some(edit) = row_edit.as_mut() {
+                            for column in 0..result.columns.len() {
+                                row.cell(|ui| {
+                                    grid_cell(ui, line, Align::Start, |ui| {
+                                        if inline_cell(ui, edit, column) {
+                                            cell_commit = Some((index, column));
+                                        }
+                                    });
+                                });
                             }
-                            None => {
-                                row.text("NULL").muted().text_sm();
-                            }
+                            edit.fresh = false;
+                            return;
                         }
+                    }
+                    for (index_cell, value) in values.iter().enumerate() {
+                        let align = if numeric[index_cell] {
+                            Align::End
+                        } else {
+                            Align::Start
+                        };
+                        row.cell(|ui| {
+                            grid_cell(ui, line, align, |ui| match value {
+                                Some(text) => {
+                                    ui.text(text).mono().text_sm();
+                                }
+                                None => {
+                                    ui.text("NULL").muted().text_sm();
+                                }
+                            });
+                        });
                     }
                 }
             });
@@ -1463,16 +2349,33 @@ fn grid(ui: &mut Ui<'_>, tab: &mut Tab, _kind: DbKind, actions: &mut Vec<Action>
         }
     }
     tab.selected_rows = selected;
+    if let Some((row, column)) = cell_commit {
+        actions.push(Action::CommitCell {
+            tab: id,
+            row,
+            column,
+        });
+    }
     if let Some(row) = activated {
         if is_table {
-            actions.push(Action::EditRow(id, row));
+            actions.push(Action::BeginRowEdit(id, row));
         }
     }
     let first_selected = tab.selected_rows.iter().next().copied();
     let selected_rows = tab.selected_rows.clone();
     ui.context_menu(&response).children(|ui| {
         if ui
-            .menu_item("编辑该行")
+            .menu_item("行内编辑该行")
+            .icon(IconName::Edit)
+            .disabled(!is_table || first_selected.is_none())
+            .clicked()
+        {
+            if let Some(row) = first_selected {
+                actions.push(Action::BeginRowEdit(id, row));
+            }
+        }
+        if ui
+            .menu_item("弹窗编辑该行…")
             .icon(IconName::Edit)
             .disabled(!is_table || first_selected.is_none())
             .clicked()
@@ -1541,6 +2444,140 @@ fn grid(ui: &mut Ui<'_>, tab: &mut Tab, _kind: DbKind, actions: &mut Vec<Action>
     }
 }
 
+/// 单元格内容，并在右侧和底部画出 1px 网格线。
+fn grid_cell<'a>(
+    ui: &mut Ui<'a>,
+    line: cpui::Color,
+    align: Align,
+    content: impl FnOnce(&mut Ui<'a>),
+) {
+    let mut style = Style::row().w_fill().h_fill().items_center();
+    if matches!(align, Align::End) {
+        style = style.justify_end();
+    }
+    ui.container(style).children(|ui| {
+        ui.container(
+            Style::default()
+                .absolute()
+                .left(0.0)
+                .right(0.0)
+                .bottom(0.0)
+                .h(1.0)
+                .bg(line),
+        );
+        ui.container(
+            Style::default()
+                .absolute()
+                .right(0.0)
+                .top(0.0)
+                .bottom(0.0)
+                .w(1.0)
+                .bg(line),
+        );
+        content(ui);
+    });
+}
+
+/// 渲染行内编辑的一个单元格，返回这一格是否需要写回数据库。
+fn inline_cell(ui: &mut Ui<'_>, edit: &mut RowEdit, column: usize) -> bool {
+    let Some(info) = edit.columns.get(column).cloned() else {
+        return false;
+    };
+    let Some(value) = edit.values.get_mut(column) else {
+        return false;
+    };
+    if info.primary_key {
+        // 主键不在这里改，避免改完后定位不到这一行。
+        ui.text(value.clone()).mono().text_sm().muted();
+        return false;
+    }
+    let data_type = info.data_type.to_ascii_lowercase();
+    let autofocus = edit.fresh && column == 0;
+    if data_type.contains("bool") {
+        let mut on = parse_bool_text(value);
+        let response = ui.switch(&mut on, "").response();
+        if response.changed() {
+            *value = if on {
+                String::from("true")
+            } else {
+                String::from("false")
+            };
+            edit.nulls[column] = false;
+            return true;
+        }
+        return false;
+    }
+    if is_integer_column(&data_type) {
+        let mut number: i64 = value.trim().parse().unwrap_or(0);
+        let response = ui
+            .number_input(&mut number, i64::MIN..=i64::MAX)
+            .small()
+            .w_fill()
+            .response();
+        if response.changed() {
+            *value = number.to_string();
+            edit.nulls[column] = false;
+            return true;
+        }
+        return false;
+    }
+    if data_type == "date" {
+        let mut date = parse_date_text(value);
+        let response = ui.date_picker(&mut date).w_fill().response();
+        if response.changed() {
+            if let Some(date) = date {
+                *value = date.to_string();
+                edit.nulls[column] = false;
+                return true;
+            }
+        }
+        return false;
+    }
+    let placeholder = if edit.nulls[column] {
+        String::from("NULL")
+    } else {
+        String::new()
+    };
+    let input = ui
+        .text_input(value)
+        .small()
+        .mono()
+        .w_fill()
+        .placeholder(placeholder);
+    let input = if autofocus { input.autofocus() } else { input };
+    let response = input.response();
+    if response.changed() {
+        edit.nulls[column] = false;
+    }
+    response.submitted() || response.lost_focus()
+}
+
+/// 整数类型的列用数字输入框。
+fn is_integer_column(data_type: &str) -> bool {
+    data_type.contains("int") || data_type.contains("serial")
+}
+
+fn parse_bool_text(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "t" | "true" | "1"
+    )
+}
+
+/// 从 `2026-03-09` 或 `2026-03-09 12:00:00` 里取出日期。
+fn parse_date_text(text: &str) -> Option<cpui::Date> {
+    let mut parts = text.trim().splitn(3, '-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts
+        .next()?
+        .split(|ch: char| !ch.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    cpui::Date::new(year, month, day)
+}
+
 fn pagination(ui: &mut Ui<'_>, tab: &mut Tab, actions: &mut Vec<Action>) {
     let id = tab.id;
     let rows = tab.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
@@ -1590,6 +2627,7 @@ fn pagination(ui: &mut Ui<'_>, tab: &mut Tab, actions: &mut Vec<Action>) {
 fn inspector(
     ui: &mut Ui<'_>,
     connections: &mut [ConnState],
+    groups: &[ConnGroup],
     selected: &mut Option<NodeKey>,
     tabs: &mut [Tab],
     active_tab: &mut Option<u64>,
@@ -1637,6 +2675,9 @@ fn inspector(
                         Some(NodeKey::Connection(id)) | Some(NodeKey::Schema(id, _)) => {
                             connection_inspector(ui, connections, id, actions)
                         }
+                        Some(NodeKey::Group(id)) => {
+                            group_inspector(ui, groups, connections, id, actions)
+                        }
                         None => {
                             let active = active_tab
                                 .and_then(|id| tabs.iter().find(|t| t.id == id))
@@ -1671,6 +2712,7 @@ fn table_inspector(
     ui.text(format_args!("{} / {}", conn.cfg.kind.label(), schema))
         .muted()
         .text_sm();
+    let read_only = conn.cfg.read_only;
     ui.container(Style::default().h(8));
     ui.row().gap(6).children(|ui| {
         if ui.button("打开数据").primary().small().clicked() {
@@ -1690,14 +2732,39 @@ fn table_inspector(
     });
     ui.container(Style::default().h(6));
     ui.row().gap(6).children(|ui| {
-        if ui.button("添加列").small().outline().clicked() {
+        if ui
+            .button("表设计器")
+            .small()
+            .outline()
+            .disabled(read_only)
+            .clicked()
+        {
+            actions.push(Action::OpenTableDesigner(
+                conn_id,
+                schema.to_string(),
+                table.to_string(),
+            ));
+        }
+        if ui
+            .button("添加列")
+            .small()
+            .outline()
+            .disabled(read_only)
+            .clicked()
+        {
             actions.push(Action::OpenAddColumn(
                 conn_id,
                 schema.to_string(),
                 table.to_string(),
             ));
         }
-        if ui.button("重命名").small().outline().clicked() {
+        if ui
+            .button("重命名")
+            .small()
+            .outline()
+            .disabled(read_only)
+            .clicked()
+        {
             actions.push(Action::OpenRenameTable(
                 conn_id,
                 schema.to_string(),
@@ -1714,14 +2781,26 @@ fn table_inspector(
                 table.to_string(),
             ));
         }
-        if ui.button("清空").small().outline().clicked() {
+        if ui
+            .button("清空")
+            .small()
+            .outline()
+            .disabled(read_only)
+            .clicked()
+        {
             actions.push(Action::AskTruncateTable(
                 conn_id,
                 schema.to_string(),
                 table.to_string(),
             ));
         }
-        if ui.button("删除表").small().danger().clicked() {
+        if ui
+            .button("删除表")
+            .small()
+            .danger()
+            .disabled(read_only)
+            .clicked()
+        {
             actions.push(Action::AskDropTable(
                 conn_id,
                 schema.to_string(),
@@ -1811,6 +2890,50 @@ fn column_inspector(
     }
 }
 
+fn group_inspector(
+    ui: &mut Ui<'_>,
+    groups: &[ConnGroup],
+    connections: &[ConnState],
+    id: u64,
+    actions: &mut Vec<Action>,
+) {
+    let Some(group) = groups.iter().find(|group| group.id == id) else {
+        ui.text("目录已删除").muted();
+        return;
+    };
+    let conns = connections
+        .iter()
+        .filter(|conn| conn.cfg.group == Some(id))
+        .count();
+    let children = groups.iter().filter(|item| item.parent == Some(id)).count();
+    ui.column().gap(8).children(|ui| {
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.icon(IconName::Folder);
+            ui.text(group.name.clone());
+        });
+        ui.text(group_path(groups, Some(id))).text_sm().muted();
+        ui.row().gap(6).children(|ui| {
+            ui.badge(format_args!("{conns} 个连接"));
+            ui.badge(format_args!("{children} 个子目录"));
+        });
+        ui.container(Style::default().h(4));
+        ui.row().gap(6).children(|ui| {
+            if ui.button("新建连接").small().outline().clicked() {
+                actions.push(Action::NewConnectionInGroup(Some(id)));
+            }
+            if ui.button("子目录").small().outline().clicked() {
+                actions.push(Action::NewGroup(Some(id)));
+            }
+            if ui.button("重命名").small().outline().clicked() {
+                actions.push(Action::RenameGroup(id));
+            }
+            if ui.button("删除").small().danger().clicked() {
+                actions.push(Action::AskDeleteGroup(id));
+            }
+        });
+    });
+}
+
 fn connection_inspector(
     ui: &mut Ui<'_>,
     connections: &mut [ConnState],
@@ -1828,8 +2951,20 @@ fn connection_inspector(
     let schemas = conn.schemas.len();
     let table_count: usize = conn.tables.values().map(Vec::len).sum();
     let connected = conn.worker.is_some();
+    let read_only = conn.cfg.read_only;
     ui.text(name);
-    ui.text(kind.label()).muted().text_sm();
+    ui.row().gap(6).items_center().children(|ui| {
+        ui.text(kind.label()).muted().text_sm();
+        if read_only {
+            ui.badge("只读连接").warning().icon(IconName::Lock);
+        }
+    });
+    if read_only {
+        ui.container(Style::default().h(6));
+        ui.alert("该连接已开启只读，只能查询，不能改数据或表结构")
+            .warning()
+            .icon(IconName::Lock);
+    }
     ui.container(Style::default().h(8));
     ui.text(summary).text_sm();
     ui.container(Style::default().h(6));
@@ -1907,6 +3042,9 @@ fn status_bar(
             ui.text(status.clone()).text_sm().muted();
             ui.spacer();
             if let Some(conn) = active {
+                if conn.cfg.read_only {
+                    ui.badge("只读连接").warning().icon(IconName::Lock);
+                }
                 ui.text(conn.cfg.summary()).text_sm().muted();
             }
             ui.text(format_args!("RustDB Studio {}", env!("CARGO_PKG_VERSION")))
@@ -1915,7 +3053,12 @@ fn status_bar(
         });
 }
 
-fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec<Action>) {
+fn connection_dialog(
+    ui: &mut Ui<'_>,
+    dialog: &mut ConnDialog,
+    groups: &[ConnGroup],
+    actions: &mut Vec<Action>,
+) {
     let title = if dialog.editing.is_some() {
         "编辑连接"
     } else {
@@ -1930,16 +3073,34 @@ fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec
                         .w_fill();
                 });
                 ui.field("类型").children(|ui| {
-                    let kinds = [
-                        (DbKind::Sqlite, "SQLite"),
-                        (DbKind::MySql, "MySQL"),
-                        (DbKind::Postgres, "PostgreSQL"),
-                    ];
+                    let kinds: Vec<(DbKind, &str)> = DbKind::ALL
+                        .iter()
+                        .map(|kind| (*kind, kind.label()))
+                        .collect();
                     if ui.select(&mut dialog.draft.kind, &kinds).w_fill().changed() {
                         dialog.draft.port = dialog.draft.kind.default_port();
                     }
                 });
-                if matches!(dialog.draft.kind, DbKind::Sqlite) {
+                ui.field("目录").children(|ui| {
+                    let mut options: Vec<(Option<u64>, String)> =
+                        vec![(None, String::from("（根目录）"))];
+                    for group in groups {
+                        options.push((Some(group.id), group.name.clone()));
+                    }
+                    ui.select(&mut dialog.draft.group, &options).w_fill();
+                });
+                if dialog.draft.kind.is_file() {
+                    let duck = dialog.draft.kind == DbKind::DuckDb;
+                    let title = if duck {
+                        "选择 DuckDB 数据库"
+                    } else {
+                        "选择 SQLite 数据库"
+                    };
+                    let extensions: &[&str] = if duck {
+                        &["duckdb", "db"]
+                    } else {
+                        &["db", "sqlite", "sqlite3"]
+                    };
                     ui.field("数据库文件")
                         .description("文件不存在时会自动创建")
                         .children(|ui| {
@@ -1951,8 +3112,8 @@ fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec
                                     ui.show_file_dialog(
                                         "sqlite-file",
                                         FileDialog::open_file()
-                                            .title("选择 SQLite 数据库")
-                                            .filter("SQLite", &["db", "sqlite", "sqlite3"]),
+                                            .title(title)
+                                            .filter(dialog.draft.kind.label(), extensions),
                                     );
                                 }
                             });
@@ -1964,6 +3125,10 @@ fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec
                             }
                         });
                 } else {
+                    let (db_label, db_placeholder, db_hint) = match dialog.draft.kind {
+                        DbKind::ClickHouse => ("数据库", "default", "可选，留空使用 default"),
+                        _ => ("数据库", "默认数据库", "可选，留空使用服务端默认库"),
+                    };
                     ui.field("主机").children(|ui| {
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.text_input(&mut dialog.draft.host).w_fill();
@@ -1983,21 +3148,47 @@ fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec
                             .revealable()
                             .w_fill();
                     });
-                    ui.field("数据库")
-                        .description("可选，留空使用服务端默认库")
-                        .children(|ui| {
-                            ui.text_input(&mut dialog.draft.database)
-                                .placeholder("默认数据库")
-                                .w_fill();
-                        });
+                    ui.field(db_label).description(db_hint).children(|ui| {
+                        ui.text_input(&mut dialog.draft.database)
+                            .placeholder(db_placeholder)
+                            .w_fill();
+                    });
                 }
             });
-            ui.switch(&mut dialog.draft.save_password, "保存密码到本地");
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.switch(&mut dialog.draft.save_password, "保存密码到本地");
+            });
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.switch(&mut dialog.draft.read_only, "只读连接");
+                ui.text("开启后只能执行查询，不能改数据或表结构")
+                    .text_sm()
+                    .muted();
+            });
+            if dialog.testing {
+                ui.alert("正在测试连接…").warning();
+            }
+            if let Some((ok, message)) = &dialog.test_result {
+                if *ok {
+                    ui.alert(format_args!("连接成功：{message}")).success();
+                } else {
+                    ui.alert(format_args!("连接失败：{message}")).danger();
+                }
+            }
             if let Some(error) = &dialog.error {
                 ui.alert(error.clone()).danger();
             }
             ui.container(Style::default().h(6));
             ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui
+                    .button("测试连接")
+                    .small()
+                    .outline()
+                    .disabled(dialog.testing)
+                    .clicked()
+                {
+                    actions.push(Action::TestConnection);
+                }
+                ui.spacer();
                 if ui.button("取消").clicked() {
                     ui.close_dialog("connection");
                 }
@@ -2022,6 +3213,10 @@ fn confirm_dialog(
     let Some(pending) = confirm.clone() else {
         return;
     };
+    // alert_dialog 不会自己打开，需要先登记为打开状态。
+    if !ui.is_dialog_open("confirm") {
+        ui.open_dialog("confirm");
+    }
     let (title, description) = match &pending {
         Confirm::DeleteConnection(id) => {
             let name = connections
@@ -2049,6 +3244,14 @@ fn confirm_dialog(
         Confirm::DeleteRows(_) => (
             String::from("删除选中的行？"),
             String::from("被删除的行无法恢复。"),
+        ),
+        Confirm::DropDatabase { database, .. } => (
+            format!("删除数据库「{database}」？"),
+            String::from("数据库及其中的所有表和数据都会被永久删除，无法恢复。"),
+        ),
+        Confirm::DeleteGroup(_) => (
+            String::from("删除该目录？"),
+            String::from("目录里的连接与子目录会移到上一级，连接本身不会被删除。"),
         ),
     };
     let confirmed = ui
@@ -2158,27 +3361,46 @@ fn designer_dialog(
     let Some(designer) = designer.as_mut() else {
         return;
     };
+    let editing = designer.table.clone();
+    let title = if editing.is_some() {
+        "表设计器"
+    } else {
+        "新建表"
+    };
     let types: Vec<(String, String)> = COLUMN_TYPES
         .iter()
         .map(|item| (item.to_string(), item.to_string()))
         .collect();
-    ui.dialog("table-designer").title("新建表").children(|ui| {
+    ui.dialog("table-designer").title(title).children(|ui| {
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("表名").text_sm().muted();
                 ui.text_input(&mut designer.name)
-                    .placeholder("新表名称")
+                    .placeholder("表名")
                     .w_fill();
                 ui.text(format_args!("模式 {}", designer.schema))
                     .text_sm()
                     .muted();
             });
-            ui.separator();
+            if let Some(notice) = &designer.notice {
+                ui.alert(notice.clone()).warning();
+            }
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text("列名").text_sm().muted().w_fill();
+                ui.text("类型").text_sm().muted().w(170);
+                ui.text("").w(26);
+            });
             let count = designer.columns.len();
             ui.scroll().w_fill().max_h(400).children(|ui| {
                 for index in 0..count {
                     ui.container(Style::column().w_fill().py(4).gap(4))
                         .children(|ui| {
+                            let mut options = types.clone();
+                            let current = designer.columns[index].data_type.clone();
+                            if !types.iter().any(|(_, label)| label == &current) {
+                                options.push((current.clone(), current.clone()));
+                            }
+                            let original = designer.columns[index].original_name.clone();
                             ui.row().w_fill().gap(6).items_center().children(|ui| {
                                 ui.container(Style::row().w_fill()).children(|ui| {
                                     ui.text_input(&mut designer.columns[index].name)
@@ -2186,7 +3408,7 @@ fn designer_dialog(
                                         .w_fill();
                                 });
                                 ui.container(Style::row().w(170)).children(|ui| {
-                                    ui.select(&mut designer.columns[index].data_type, &types)
+                                    ui.select(&mut designer.columns[index].data_type, &options)
                                         .w_fill();
                                 });
                                 if ui
@@ -2201,16 +3423,36 @@ fn designer_dialog(
                                     designer.columns.remove(index);
                                 }
                             });
-                            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                                ui.checkbox(&mut designer.columns[index].primary_key, "主键");
-                                ui.checkbox(&mut designer.columns[index].not_null, "非空");
-                                ui.container(Style::row().w(180)).children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if editing.is_some() {
+                                    // 已有表不支持在界面里改主键，这里只做展示。
+                                    if designer.columns[index].primary_key {
+                                        ui.badge("PK").primary();
+                                    }
+                                } else {
+                                    ui.switch(&mut designer.columns[index].primary_key, "主键");
+                                }
+                                ui.switch(&mut designer.columns[index].not_null, "非空");
+                                ui.container(Style::row().w_fill()).children(|ui| {
                                     ui.text_input(&mut designer.columns[index].default)
+                                        .small()
                                         .placeholder("默认值")
                                         .w_fill();
                                 });
+                                match &original {
+                                    Some(name) => {
+                                        ui.badge(format_args!("原有 {name}"));
+                                    }
+                                    None => {
+                                        ui.badge("新列").primary();
+                                    }
+                                }
                             });
                         });
+                    if designer.columns.len() < count {
+                        // 删掉了一列，下一帧再渲染剩下的。
+                        break;
+                    }
                 }
             });
             if ui
@@ -2230,7 +3472,11 @@ fn designer_dialog(
                 if ui.button("取消").clicked() {
                     ui.close_dialog("table-designer");
                 }
-                if ui.button("创建").primary().clicked() {
+                if editing.is_some() {
+                    if ui.button("保存结构").primary().clicked() {
+                        actions.push(Action::SaveTableDesigner);
+                    }
+                } else if ui.button("创建").primary().clicked() {
                     actions.push(Action::SaveNewTable);
                 }
             });
@@ -2313,6 +3559,319 @@ fn rename_dialog(ui: &mut Ui<'_>, draft: &mut Option<RenameTable>, actions: &mut
     });
 }
 
+fn copy_dialog(
+    ui: &mut Ui<'_>,
+    copy: &mut Option<CopyDialog>,
+    connections: &[ConnState],
+    actions: &mut Vec<Action>,
+) {
+    let Some(draft) = copy.as_mut() else {
+        return;
+    };
+    let _closed = ui.dialog("copy").title("复制表到其他连接").children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.text(format_args!("源表：{} / {}", draft.schema, draft.table))
+                .text_sm()
+                .muted();
+            ui.form().children(|ui| {
+                ui.field("目标连接").children(|ui| {
+                    let options: Vec<(u64, String)> = connections
+                        .iter()
+                        .filter(|conn| conn.cfg.id != draft.conn)
+                        .map(|conn| {
+                            let name = if conn.status.is_ready() {
+                                conn.cfg.name.clone()
+                            } else {
+                                format!("{}（未连接）", conn.cfg.name)
+                            };
+                            (conn.cfg.id, name)
+                        })
+                        .collect();
+                    if options.is_empty() {
+                        ui.text("没有可用的其他连接").muted().text_sm();
+                    } else {
+                        ui.select(&mut draft.target, &options).w_fill();
+                    }
+                });
+                ui.field("目标表名").children(|ui| {
+                    ui.text_input(&mut draft.target_name).w_fill();
+                });
+                ui.field("建表").children(|ui| {
+                    ui.checkbox(&mut draft.create_table, "先复制表结构");
+                });
+            });
+            if let Some(error) = &draft.error {
+                ui.alert(error.clone()).danger();
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("copy");
+                }
+                if ui.button("开始复制").primary().clicked() {
+                    actions.push(Action::StartCopy);
+                }
+            });
+        });
+    });
+    if ui.dialog_dismissed("copy") {
+        *copy = None;
+    }
+}
+
+fn conn_export_dialog(
+    ui: &mut Ui<'_>,
+    draft: &mut Option<ConnExportDraft>,
+    connections: &[ConnState],
+    actions: &mut Vec<Action>,
+) {
+    let Some(state) = draft.as_mut() else {
+        return;
+    };
+    let _closed = ui.dialog("conn-export").title("导出连接").children(|ui| {
+        ui.column().w(460).gap(8).children(|ui| {
+            ui.text("勾选要导出的连接，目录结构会一并保存，导入时按原层级还原。")
+                .text_sm()
+                .muted();
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                if ui.button("全选").small().clicked() {
+                    for (_, on) in state.selected.iter_mut() {
+                        *on = true;
+                    }
+                }
+                if ui.button("全不选").small().clicked() {
+                    for (_, on) in state.selected.iter_mut() {
+                        *on = false;
+                    }
+                }
+                ui.spacer();
+                let chosen = state.selected.iter().filter(|(_, on)| *on).count();
+                ui.text(format_args!("已选 {chosen} / {}", state.selected.len()))
+                    .text_sm()
+                    .muted();
+            });
+            ui.scroll().w_fill().max_h(240).children(|ui| {
+                for (id, on) in state.selected.iter_mut() {
+                    let Some(conn) = connections.iter().find(|c| c.cfg.id == *id) else {
+                        continue;
+                    };
+                    ui.checkbox(
+                        on,
+                        format!("{} · {}", conn.cfg.name, conn.cfg.kind.label()),
+                    );
+                }
+            });
+            ui.checkbox(&mut state.include_password, "包含密码（明文保存）");
+            if let Some(error) = &state.error {
+                ui.alert(error.clone()).danger();
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("conn-export");
+                }
+                if ui.button("选择文件并导出…").primary().clicked() {
+                    actions.push(Action::ExportConnections);
+                }
+            });
+        });
+    });
+    if ui.dialog_dismissed("conn-export") {
+        *draft = None;
+    }
+}
+
+fn create_db_dialog(
+    ui: &mut Ui<'_>,
+    draft: &mut Option<CreateDbDraft>,
+    connections: &[ConnState],
+    actions: &mut Vec<Action>,
+) {
+    let Some(state) = draft.as_mut() else {
+        return;
+    };
+    let Some(conn) = connections.iter().find(|c| c.cfg.id == state.conn) else {
+        return;
+    };
+    let kind = conn.cfg.kind;
+    let file = kind.is_file();
+    let title = format!("新建数据库 · {}", conn.cfg.name);
+    let _closed = ui.dialog("create-db").title(title).children(|ui| {
+        ui.column().w(460).gap(8).children(|ui| {
+            ui.form().children(|ui| {
+                ui.field("数据库名称")
+                    .description(if file {
+                        "留空时用文件名"
+                    } else {
+                        "只能包含字母、数字、下划线和连字符"
+                    })
+                    .children(|ui| {
+                        ui.text_input(&mut state.name)
+                            .placeholder(if file { "可选" } else { "例如：app_prod" })
+                            .w_fill();
+                    });
+                if file {
+                    let extensions: &[&str] = if kind == DbKind::DuckDb {
+                        &["duckdb", "db"]
+                    } else {
+                        &["db", "sqlite", "sqlite3"]
+                    };
+                    ui.field("数据库文件")
+                        .description("文件不存在时会自动创建，并作为新连接加入列表")
+                        .children(|ui| {
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                ui.text_input(&mut state.file)
+                                    .placeholder("/home/user/new.db")
+                                    .w_fill();
+                                if ui.button("浏览…").clicked() {
+                                    ui.show_file_dialog(
+                                        "new-db-file",
+                                        FileDialog::save_file()
+                                            .title("新建数据库文件")
+                                            .filter(kind.label(), extensions),
+                                    );
+                                }
+                            });
+                            if let Some(path) = ui
+                                .file_dialog_result("new-db-file")
+                                .and_then(|paths| paths.first())
+                                .cloned()
+                            {
+                                state.file = path.display().to_string();
+                            }
+                        });
+                } else {
+                    ui.field("执行语句").children(|ui| {
+                        ui.text("将在该连接上执行 CREATE DATABASE，成功后自动刷新对象树。")
+                            .text_sm()
+                            .muted();
+                    });
+                }
+            });
+            if let Some(error) = &state.error {
+                ui.alert(error.clone()).danger();
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("create-db");
+                }
+                if ui.button("创建").primary().clicked() {
+                    actions.push(Action::CreateDatabase);
+                }
+            });
+        });
+    });
+    if ui.dialog_dismissed("create-db") {
+        *draft = None;
+    }
+}
+
+fn transfers_dialog(ui: &mut Ui<'_>, transfers: &[Transfer], open: &mut bool) {
+    if !*open {
+        return;
+    }
+    let _closed = ui.dialog("transfers").title("任务").children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            if transfers.is_empty() {
+                ui.text("还没有导入 / 复制任务").muted().text_sm();
+            }
+            for transfer in transfers.iter().rev().take(12) {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        ui.text(transfer.title.clone());
+                        let state = if transfer.finished {
+                            String::from("已完成")
+                        } else {
+                            String::from("进行中")
+                        };
+                        if transfer.finished {
+                            ui.badge(state).success();
+                        } else {
+                            ui.badge(state);
+                        }
+                    });
+                    ui.text(format_args!("{}/{}", transfer.done, transfer.total))
+                        .text_sm()
+                        .muted();
+                    for error in &transfer.errors {
+                        ui.alert(error.clone()).danger();
+                    }
+                });
+            }
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button("关闭").clicked() {
+                    ui.close_dialog("transfers");
+                }
+            });
+        });
+    });
+    if ui.dialog_dismissed("transfers") {
+        *open = false;
+    }
+}
+
+fn group_dialog(
+    ui: &mut Ui<'_>,
+    group_edit: &mut Option<GroupDraft>,
+    groups: &[ConnGroup],
+    actions: &mut Vec<Action>,
+) {
+    let Some(draft) = group_edit.as_mut() else {
+        return;
+    };
+    let title = if draft.id.is_some() {
+        "重命名目录"
+    } else {
+        "新建目录"
+    };
+    let location = group_path(groups, draft.parent);
+    ui.dialog("group").title(title).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.field("名称").children(|ui| {
+                ui.text_input(&mut draft.name)
+                    .placeholder("例如：生产环境")
+                    .w_fill();
+            });
+            ui.field("位置").children(|ui| {
+                ui.text(location.clone()).text_sm().muted();
+            });
+            if let Some(error) = &draft.error {
+                ui.alert(error.clone()).danger();
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("group");
+                }
+                if ui.button("保存").primary().clicked() {
+                    actions.push(Action::SaveGroup);
+                }
+            });
+        });
+    });
+}
+
+/// 把目录 id 展开成 `父 / 子` 形式的路径。
+fn group_path(groups: &[ConnGroup], id: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    let mut current = id;
+    let mut guard = 0;
+    while let Some(current_id) = current {
+        let Some(group) = groups.iter().find(|group| group.id == current_id) else {
+            break;
+        };
+        parts.push(group.name.clone());
+        current = group.parent;
+        guard += 1;
+        if guard > 32 {
+            break;
+        }
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        String::from("根目录")
+    } else {
+        parts.join(" / ")
+    }
+}
+
 fn ddl_dialog(ui: &mut Ui<'_>, ddl: &mut Option<DdlView>) {
     let Some(view) = ddl.as_mut() else {
         return;
@@ -2347,13 +3906,66 @@ fn about_dialog(ui: &mut Ui<'_>) {
                 ui.text(format_args!("版本 {version}")).muted().text_sm();
                 ui.text("基于 CPUI 构建的跨平台数据库 GUI：CPU 渲染，不依赖 GPU。")
                     .text_sm();
-                ui.text("支持 SQLite、MySQL、PostgreSQL。")
+                ui.text("支持 SQLite、DuckDB、MySQL、MariaDB、TiDB、OceanBase、PostgreSQL、Kingbase、openGauss、GaussDB、SQL Server、ClickHouse。")
                     .muted()
                     .text_sm();
                 ui.container(Style::default().h(6));
                 ui.row().justify_end().children(|ui| {
                     if ui.button("关闭").primary().clicked() {
                         ui.close_dialog("about");
+                    }
+                });
+            });
+        });
+}
+
+fn server_info_dialog(
+    ui: &mut Ui<'_>,
+    view: &Option<ServerInfoView>,
+    connections: &[ConnState],
+    actions: &mut Vec<Action>,
+) {
+    let Some(view) = view else {
+        return;
+    };
+    let name = connections
+        .iter()
+        .find(|conn| conn.cfg.id == view.conn)
+        .map(|conn| conn.cfg.name.clone())
+        .unwrap_or_default();
+    ui.dialog("server-info")
+        .title(format!("{name} · 状态与详情"))
+        .children(|ui| {
+            ui.column().w(460).gap(6).children(|ui| {
+                ui.scroll().w_fill().max_h(380).children(|ui| {
+                    for (label, value) in &view.fields {
+                        ui.row().w_fill().gap(10).py(3).children(|ui| {
+                            ui.container(Style::default().w(96)).children(|ui| {
+                                ui.text(label).muted().text_sm();
+                            });
+                            ui.text(if value.trim().is_empty() { "—" } else { value })
+                                .text_sm();
+                        });
+                    }
+                    if view.loading {
+                        ui.text("正在读取运行状态…").muted().text_sm();
+                    }
+                    if let Some(error) = &view.error {
+                        ui.text(error).text_sm();
+                    }
+                });
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui
+                        .button("刷新")
+                        .small()
+                        .outline()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        actions.push(Action::RefreshServerInfo(view.conn));
+                    }
+                    if ui.button("关闭").primary().small().clicked() {
+                        ui.close_dialog("server-info");
                     }
                 });
             });

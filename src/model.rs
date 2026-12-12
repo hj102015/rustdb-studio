@@ -2,31 +2,124 @@
 
 use std::collections::BTreeSet;
 
-use cpui::Sort;
+use cpui::{IconName, Sort};
 use serde::{Deserialize, Serialize};
+
+/// 实际使用的数据库驱动。多个数据库产品共用同一种协议时映射到这里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbDriver {
+    Sqlite,
+    DuckDb,
+    Postgres,
+    MySql,
+    SqlServer,
+    ClickHouse,
+}
+
+impl DbDriver {
+    /// 文件型数据库不需要主机和端口。
+    pub fn is_file(self) -> bool {
+        matches!(self, DbDriver::Sqlite | DbDriver::DuckDb)
+    }
+}
 
 /// 支持的数据库类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DbKind {
     Sqlite,
-    Postgres,
+    DuckDb,
     MySql,
+    MariaDb,
+    TiDb,
+    OceanBase,
+    Postgres,
+    Kingbase,
+    OpenGauss,
+    GaussDb,
+    SqlServer,
+    ClickHouse,
 }
 
 impl DbKind {
+    pub const ALL: [DbKind; 12] = [
+        DbKind::Sqlite,
+        DbKind::DuckDb,
+        DbKind::MySql,
+        DbKind::MariaDb,
+        DbKind::TiDb,
+        DbKind::OceanBase,
+        DbKind::Postgres,
+        DbKind::Kingbase,
+        DbKind::OpenGauss,
+        DbKind::GaussDb,
+        DbKind::SqlServer,
+        DbKind::ClickHouse,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             DbKind::Sqlite => "SQLite",
-            DbKind::Postgres => "PostgreSQL",
+            DbKind::DuckDb => "DuckDB",
             DbKind::MySql => "MySQL",
+            DbKind::MariaDb => "MariaDB",
+            DbKind::TiDb => "TiDB",
+            DbKind::OceanBase => "OceanBase",
+            DbKind::Postgres => "PostgreSQL",
+            DbKind::Kingbase => "Kingbase",
+            DbKind::OpenGauss => "openGauss",
+            DbKind::GaussDb => "GaussDB",
+            DbKind::SqlServer => "SQL Server",
+            DbKind::ClickHouse => "ClickHouse",
+        }
+    }
+
+    pub fn driver(self) -> DbDriver {
+        match self {
+            DbKind::Sqlite => DbDriver::Sqlite,
+            DbKind::DuckDb => DbDriver::DuckDb,
+            DbKind::MySql | DbKind::MariaDb | DbKind::TiDb | DbKind::OceanBase => DbDriver::MySql,
+            DbKind::Postgres | DbKind::Kingbase | DbKind::OpenGauss | DbKind::GaussDb => {
+                DbDriver::Postgres
+            }
+            DbKind::SqlServer => DbDriver::SqlServer,
+            DbKind::ClickHouse => DbDriver::ClickHouse,
+        }
+    }
+
+    /// 文件型数据库（SQLite / DuckDB）不需要主机和端口。
+    pub fn is_file(self) -> bool {
+        self.driver().is_file()
+    }
+
+    /// 对象树里每个产品用不同图标区分。
+    pub fn icon(self) -> IconName {
+        match self {
+            DbKind::Sqlite => IconName::FileData,
+            DbKind::DuckDb => IconName::Sigma,
+            DbKind::MySql => IconName::Database,
+            DbKind::MariaDb => IconName::Archive,
+            DbKind::TiDb => IconName::Cpu,
+            DbKind::OceanBase => IconName::Layers,
+            DbKind::Postgres => IconName::Containers,
+            DbKind::Kingbase => IconName::Shield,
+            DbKind::OpenGauss => IconName::Modules,
+            DbKind::GaussDb => IconName::Cloud,
+            DbKind::SqlServer => IconName::Server,
+            DbKind::ClickHouse => IconName::Zap,
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            DbKind::Sqlite => 0,
-            DbKind::Postgres => 5432,
-            DbKind::MySql => 3306,
+            DbKind::Sqlite | DbKind::DuckDb => 0,
+            DbKind::MySql | DbKind::MariaDb => 3306,
+            DbKind::TiDb => 4000,
+            DbKind::OceanBase => 2881,
+            DbKind::Postgres | DbKind::OpenGauss => 5432,
+            DbKind::Kingbase => 54321,
+            DbKind::GaussDb => 8000,
+            DbKind::SqlServer => 1433,
+            DbKind::ClickHouse => 8123,
         }
     }
 }
@@ -57,6 +150,12 @@ pub struct ConnectionConfig {
     pub database: String,
     #[serde(default = "default_true")]
     pub save_password: bool,
+    /// 所属目录，`None` 表示放在根目录。
+    #[serde(default)]
+    pub group: Option<u64>,
+    /// 只读连接：只允许查询，禁止任何写操作。
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 fn default_host() -> String {
@@ -75,34 +174,59 @@ impl ConnectionConfig {
             password: String::new(),
             database: String::new(),
             save_password: true,
+            group: None,
+            read_only: false,
         }
     }
 
     /// 侧栏与状态栏中的简短描述。
     pub fn summary(&self) -> String {
-        match self.kind {
-            DbKind::Sqlite => {
-                if self.database.is_empty() {
-                    String::from("未选择数据库文件")
-                } else {
-                    self.database.clone()
-                }
+        if self.kind.is_file() {
+            if self.database.is_empty() {
+                String::from("未选择数据库文件")
+            } else {
+                self.database.clone()
             }
-            _ => {
-                let db = if self.database.is_empty() {
-                    String::new()
-                } else {
-                    format!("/{}", self.database)
-                };
-                format!("{}@{}:{}{}", self.user, self.host, self.port, db)
-            }
+        } else {
+            let user = if self.user.is_empty() {
+                String::new()
+            } else {
+                format!("{}@", self.user)
+            };
+            let db = if self.database.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", self.database)
+            };
+            format!("{user}{}:{}{db}", self.host, self.port)
         }
     }
 }
 
+/// 连接目录，支持多层嵌套。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<u64>,
+}
+
+/// 新建 / 重命名目录的草稿。
+#[derive(Clone, Debug)]
+pub struct GroupDraft {
+    /// `Some` 表示重命名已有目录。
+    pub id: Option<u64>,
+    pub parent: Option<u64>,
+    pub name: String,
+    pub error: Option<String>,
+}
+
 /// 对象树中的一个节点。
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NodeKey {
+    /// 连接目录。
+    Group(u64),
     Connection(u64),
     Schema(u64, String),
     Table {
@@ -120,12 +244,13 @@ pub enum NodeKey {
 }
 
 impl NodeKey {
-    pub fn connection(&self) -> u64 {
+    pub fn connection(&self) -> Option<u64> {
         match self {
-            NodeKey::Connection(id) => *id,
-            NodeKey::Schema(id, _) => *id,
-            NodeKey::Table { conn, .. } => *conn,
-            NodeKey::Column { conn, .. } => *conn,
+            NodeKey::Group(_) => None,
+            NodeKey::Connection(id) => Some(*id),
+            NodeKey::Schema(id, _) => Some(*id),
+            NodeKey::Table { conn, .. } => Some(*conn),
+            NodeKey::Column { conn, .. } => Some(*conn),
         }
     }
 }
@@ -165,10 +290,18 @@ pub struct QueryResult {
 }
 
 /// 标签页类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabKind {
     Query,
     Table,
+}
+
+/// 左侧栏的两页：对象树与 SQL 库 / 历史。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarTab {
+    #[default]
+    Objects,
+    Sql,
 }
 
 /// 标签页。
@@ -266,8 +399,26 @@ impl ConnStatus {
     }
 }
 
-/// SQL 历史中的一条。
+/// SQL 编辑器的补全弹层状态。
 #[derive(Clone, Debug)]
+pub struct Completion {
+    /// 所属标签页。
+    pub tab: u64,
+    /// 被替换的词在 SQL 中的起止字节。
+    pub start: usize,
+    pub end: usize,
+    /// 光标前的整个词，用来判断是否还是同一个词。
+    pub word: String,
+    /// 当前选中的候选。
+    pub pick: usize,
+    /// 候选：插入的文本与右侧说明。
+    pub items: Vec<(String, String)>,
+    /// 按过 Esc，同一个词不再弹出。
+    pub suppressed: bool,
+}
+
+/// SQL 历史中的一条。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub sql: String,
     pub conn: Option<u64>,
@@ -291,6 +442,55 @@ pub const COLUMN_TYPES: [&str; 11] = [
     "BLOB",
 ];
 
+/// 导出格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Csv,
+    Json,
+    Sql,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
+            ExportFormat::Sql => "sql",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "CSV",
+            ExportFormat::Json => "JSON",
+            ExportFormat::Sql => "SQL",
+        }
+    }
+}
+
+/// 一次批量执行（导入数据 / 跨连接复制）的进度。
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub id: u64,
+    pub title: String,
+    pub total: usize,
+    pub done: usize,
+    pub errors: Vec<String>,
+    pub finished: bool,
+}
+
+/// 跨连接复制表的对话框。
+#[derive(Clone, Debug)]
+pub struct CopyDialog {
+    pub conn: u64,
+    pub schema: String,
+    pub table: String,
+    pub target: u64,
+    pub target_name: String,
+    pub create_table: bool,
+    pub error: Option<String>,
+}
+
 /// 新建表 / 添加列时的一列草稿。
 #[derive(Clone, Debug)]
 pub struct ColumnDraft {
@@ -299,6 +499,8 @@ pub struct ColumnDraft {
     pub primary_key: bool,
     pub not_null: bool,
     pub default: String,
+    /// 编辑已有表时这一列原来的名字，新增列为 `None`。
+    pub original_name: Option<String>,
 }
 
 impl ColumnDraft {
@@ -309,18 +511,35 @@ impl ColumnDraft {
             primary_key: index == 0,
             not_null: false,
             default: String::new(),
+            original_name: None,
+        }
+    }
+
+    pub fn from_column(column: &ColumnInfo) -> ColumnDraft {
+        ColumnDraft {
+            name: column.name.clone(),
+            data_type: column.data_type.clone(),
+            primary_key: column.primary_key,
+            not_null: !column.nullable,
+            default: column.default.clone().unwrap_or_default(),
+            original_name: Some(column.name.clone()),
         }
     }
 }
 
-/// 新建表的表设计器。
+/// 表设计器：新建表，或修改已有表的列。
 #[derive(Clone, Debug)]
 pub struct TableDesigner {
     pub conn: u64,
     pub schema: String,
     pub name: String,
+    /// 编辑已有表时为原表名。
+    pub table: Option<String>,
     pub columns: Vec<ColumnDraft>,
+    /// 编辑已有表时的原始列信息。
+    pub original: Vec<ColumnInfo>,
     pub error: Option<String>,
+    pub notice: Option<String>,
 }
 
 /// 添加列对话框。
@@ -366,10 +585,33 @@ pub struct RowEditor {
     pub error: Option<String>,
 }
 
+/// 行内编辑：直接在结果表格的当前行里改数据。
+///
+/// 每一列都带一份编辑缓冲，改动通过 Enter、失焦或 Ctrl+S 立刻写库。
+#[derive(Clone, Debug)]
+pub struct RowEdit {
+    pub tab: u64,
+    /// 结果集中的行号。
+    pub row: usize,
+    /// 与结果集列一一对应的表结构信息。
+    pub columns: Vec<ColumnInfo>,
+    /// 编辑缓冲。
+    pub values: Vec<String>,
+    /// 该列当前是否为 NULL。
+    pub nulls: Vec<bool>,
+    /// 进入编辑时的原值，用来判断是否真的改动。
+    pub original: Vec<Option<String>>,
+    /// 主键列、类型与原值，用于定位这一行。
+    pub identity: Vec<(String, String, Option<String>)>,
+    /// 刚进入编辑，首帧把焦点放到第一个可编辑单元格。
+    pub fresh: bool,
+}
+
 /// 需要用户确认的破坏性操作。
 #[derive(Clone, Debug)]
 pub enum Confirm {
     DeleteConnection(u64),
+    DeleteGroup(u64),
     DropTable {
         conn: u64,
         schema: String,
@@ -387,13 +629,70 @@ pub enum Confirm {
         column: String,
     },
     DeleteRows(u64),
+    /// 删除数据库（库名按驱动取自连接配置或对象树里的库/schema）。
+    DropDatabase {
+        conn: u64,
+        database: String,
+    },
+}
+
+/// 「数据库状态与详情」对话框。
+#[derive(Clone, Debug)]
+pub struct ServerInfoView {
+    pub conn: u64,
+    pub loading: bool,
+    /// 名称与取值，按顺序显示。
+    pub fields: Vec<(String, String)>,
+    pub error: Option<String>,
+}
+
+/// 导出连接时勾选哪些连接。
+#[derive(Clone, Debug)]
+pub struct ConnExportDraft {
+    /// 连接 id 与是否勾选。
+    pub selected: Vec<(u64, bool)>,
+    /// 是否把密码写进导出文件。
+    pub include_password: bool,
+    pub error: Option<String>,
+}
+
+/// 「新建数据库」对话框的草稿。
+#[derive(Clone, Debug)]
+pub struct CreateDbDraft {
+    /// 在哪条连接上新建；文件型数据库会新建一条指向新文件的连接。
+    pub conn: u64,
+    pub name: String,
+    /// 文件型数据库的新文件路径。
+    pub file: String,
+    pub error: Option<String>,
+}
+
+/// 连接导入 / 导出的文件格式。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnectionBundle {
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub connections: Vec<ConnectionConfig>,
+    /// 连接用到的目录，导入时保持原来的层级。
+    #[serde(default)]
+    pub groups: Vec<ConnGroup>,
 }
 
 /// 界面里触发、稍后统一执行的动作，避免绘制过程中重复借用状态。
 #[derive(Clone, Debug)]
 pub enum Action {
     NewConnection,
+    /// 在指定目录下新建连接。
+    NewConnectionInGroup(Option<u64>),
     EditConnection(u64),
+    /// 用对话框里的配置试连一次，不保存、不加入连接列表。
+    TestConnection,
+    /// 新建目录，参数为父目录。
+    NewGroup(Option<u64>),
+    RenameGroup(u64),
+    SaveGroup,
+    AskDeleteGroup(u64),
     Connect(u64),
     Disconnect(u64),
     AskDeleteConnection(u64),
@@ -403,6 +702,11 @@ pub enum Action {
     OpenTable(u64, String, String),
     NewQueryTab(Option<u64>),
     CloseTab(u64),
+    /// 关掉除这条以外的标签页。
+    CloseOtherTabs(u64),
+    /// 关掉这条标签页右边的全部。
+    CloseTabsAfter(u64),
+    CloseAllTabs,
     RunTab(u64),
     RefreshTab(u64),
     ExportTab(u64),
@@ -419,6 +723,18 @@ pub enum Action {
     },
     /// 打开行编辑器；`row` 为结果集里的行号。
     EditRow(u64, usize),
+    /// 双击进入行内编辑。
+    BeginRowEdit(u64, usize),
+    /// 行内编辑的某个单元格结束输入，写回数据库。
+    CommitCell {
+        tab: u64,
+        row: usize,
+        column: usize,
+    },
+    /// 提交并退出行内编辑，然后刷新数据。
+    SaveTab(u64),
+    /// 放弃行内编辑。
+    CancelRowEdit,
     InsertRow(u64),
     DuplicateRow(u64, usize),
     /// 删除表格中选中的行。
@@ -426,7 +742,10 @@ pub enum Action {
     SubmitRow,
     /// 表结构操作。
     NewTable(u64, String),
+    /// 打开已有表的表设计器。
+    OpenTableDesigner(u64, String, String),
     SaveNewTable,
+    SaveTableDesigner,
     AskDropTable(u64, String, String),
     AskTruncateTable(u64, String, String),
     AskDropColumn(u64, String, String, String),
@@ -435,6 +754,98 @@ pub enum Action {
     OpenRenameTable(u64, String, String),
     SaveRenameTable,
     ShowDdl(u64, String, String),
+    /// 从 CSV / JSON 文件导入数据到当前表。
+    ImportTab(u64),
+    /// 按指定格式导出当前结果。
+    ExportTabAs(u64, ExportFormat),
+    /// 打开 / 关闭任务面板。
+    ToggleTransfers,
+    /// 保存会话后退出。
+    Quit,
+    /// SQL 库：新建文件夹 / 片段，打开已有片段。
+    NewSqlFolder,    NewSqlSnippet,
+    SaveCurrentSql(u64),
+    OpenSnippet(u64),
+    DeleteSnippet(u64),
+    SaveSqlDraft,
+    /// 打开跨连接复制表的对话框。
+    CopyTable(u64, String, String),
+    StartCopy,
+    /// 把连接拖到某个目录（`None` 为根目录）。
+    MoveConnection(u64, Option<u64>),
+    /// 拖到另一条连接的前面 / 后面，用于同目录排序或跨目录移动。
+    MoveConnectionBeside(u64, u64, bool),
+    /// 在同目录内上移 / 下移一位。
+    MoveConnectionUp(u64),
+    MoveConnectionDown(u64),
+    /// 复制一条连接。
+    DuplicateConnection(u64),
+    /// 打开「新建数据库」对话框。
+    NewDatabase(u64),
+    CreateDatabase,
+    /// 删除数据库前确认。
+    AskDropDatabase(u64, String),
+    /// 打开连接导出对话框 / 选择导出与导入的文件。
+    OpenConnExport,
+    ExportConnections,
+    ImportConnections,
+    /// 切换左侧栏的页签。
+    SetSidebarTab(SidebarTab),
+    /// 在浏览器里打开项目主页。
+    OpenGithub,
+    /// 打开连接的状态与详情。
+    ShowServerInfo(u64),
+    /// 重新读取运行状态。
+    RefreshServerInfo(u64),
     /// 用户确认后的破坏性操作。
     Confirmed(Confirm),
+}
+
+/// SQL 库中的文件夹。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SqlFolder {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub parent: Option<u64>,
+}
+
+/// SQL 库里保存的一段 SQL。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SqlSnippet {
+    pub id: u64,
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub folder: Option<u64>,
+}
+
+/// 新建 / 重命名 SQL 片段或文件夹的草稿。
+#[derive(Clone, Debug)]
+pub struct SqlDraft {
+    /// `Some` 表示编辑已有片段。
+    pub id: Option<u64>,
+    pub folder: Option<u64>,
+    pub name: String,
+    pub sql: String,
+    /// 只新建文件夹，不保存 SQL。
+    pub folder_only: bool,
+    pub error: Option<String>,
+}
+
+/// 持久化到本地的标签页，重启后恢复。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionTab {
+    #[serde(default)]
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+    #[serde(default)]
+    pub conn: Option<u64>,
+    #[serde(default)]
+    pub sql: String,
+    #[serde(default)]
+    pub object: Option<(String, String)>,
+    #[serde(default)]
+    pub filter: String,
 }

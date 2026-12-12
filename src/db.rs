@@ -8,7 +8,9 @@ use std::time::Instant;
 
 use cpui::Waker;
 
-use crate::model::{ColumnInfo, ConnectionConfig, DbKind, QueryResult, ResultColumn, TableEntry};
+use crate::model::{
+    ColumnInfo, ConnectionConfig, DbDriver, DbKind, QueryResult, ResultColumn, TableEntry,
+};
 
 /// 后台线程收到的请求。
 pub enum Request {
@@ -31,6 +33,11 @@ pub enum Request {
         schema: Option<String>,
         table: Option<String>,
     },
+    /// 行内编辑写入单个单元格，结果不影响标签页正在执行的查询。
+    Edit {
+        tab: u64,
+        sql: String,
+    },
     /// 读取对象的建表语句。
     Ddl {
         schema: String,
@@ -41,6 +48,18 @@ pub enum Request {
         tab: u64,
         sql: String,
     },
+    /// 批量执行语句，逐条回报进度。
+    Batch {
+        id: u64,
+        sqls: Vec<String>,
+    },
+    /// 读取整张表的数据，用于跨连接复制。
+    FetchRows {
+        id: u64,
+        sql: String,
+    },
+    /// 读取数据库运行状态。
+    ServerInfo,
 }
 
 /// 后台线程返回的事件。
@@ -71,6 +90,12 @@ pub enum Event {
         table: Option<String>,
         message: String,
     },
+    /// 行内编辑的写入结果。
+    Edited {
+        tab: u64,
+        ok: bool,
+        message: String,
+    },
     Ddl {
         schema: String,
         table: String,
@@ -79,6 +104,23 @@ pub enum Event {
     Count {
         tab: u64,
         total: usize,
+    },
+    /// 数据库运行状态。
+    ServerInfo {
+        fields: Vec<(String, String)>,
+        error: Option<String>,
+    },
+    /// 批量执行的进度，`error` 有值时表示这条语句失败。
+    BatchProgress {
+        id: u64,
+        done: usize,
+        total: usize,
+        error: Option<String>,
+    },
+    /// 跨连接复制时读取到的源表数据。
+    Rows {
+        id: u64,
+        result: QueryResult,
     },
     Notice {
         message: String,
@@ -160,6 +202,24 @@ impl Worker {
                         }
                         Err(message) => Some(Event::Notice { message }),
                     },
+                    Request::Edit { tab, sql } => match engine.query(&sql, 1) {
+                        Ok(result) => {
+                            let message = match result.affected_rows {
+                                Some(affected) => format!("已保存修改（影响 {affected} 行）"),
+                                None => String::from("已保存修改"),
+                            };
+                            Some(Event::Edited {
+                                tab,
+                                ok: true,
+                                message,
+                            })
+                        }
+                        Err(message) => Some(Event::Edited {
+                            tab,
+                            ok: false,
+                            message,
+                        }),
+                    },
                     Request::Ddl { schema, table } => match engine.ddl(&schema, &table) {
                         Ok(sql) => Some(Event::Ddl { schema, table, sql }),
                         Err(message) => Some(Event::Notice { message }),
@@ -177,6 +237,46 @@ impl Worker {
                         }
                         Err(_) => None,
                     },
+                    Request::ServerInfo => Some(match engine.server_info() {
+                        Ok(fields) => Event::ServerInfo {
+                            fields,
+                            error: None,
+                        },
+                        Err(message) => Event::ServerInfo {
+                            fields: Vec::new(),
+                            error: Some(message),
+                        },
+                    }),
+                    Request::Batch { id, sqls } => {
+                        let total = sqls.len();
+                        for (index, sql) in sqls.iter().enumerate() {
+                            let error = match engine.query(sql, 1) {
+                                Ok(_) => None,
+                                Err(message) => Some(message),
+                            };
+                            let failed = error.is_some();
+                            if events
+                                .send(Event::BatchProgress {
+                                    id,
+                                    done: index + 1,
+                                    total,
+                                    error,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            waker.wake();
+                            if failed {
+                                break;
+                            }
+                        }
+                        None
+                    }
+                    Request::FetchRows { id, sql } => match engine.query(&sql, 500_000) {
+                        Ok(result) => Some(Event::Rows { id, result }),
+                        Err(message) => Some(Event::Notice { message }),
+                    },
                 };
                 if let Some(event) = event {
                     if events.send(event).is_err() {
@@ -193,22 +293,63 @@ impl Worker {
 /// 具体数据库实现。
 enum Engine {
     Sqlite(rusqlite::Connection),
+    DuckDb(duckdb::Connection),
     Postgres(postgres::Client),
     MySql(mysql::Conn),
+    SqlServer(SqlServerEngine),
+    ClickHouse(ClickHouseEngine),
+}
+
+/// SQL Server：tiberius 是异步的，在后台线程里自带一个小型运行时。
+struct SqlServerEngine {
+    client: tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>,
+    runtime: tokio::runtime::Runtime,
+}
+
+/// ClickHouse：通过 HTTP 接口访问。
+struct ClickHouseEngine {
+    url: String,
+    user: String,
+    password: String,
+    database: String,
+    readonly: bool,
+    agent: ureq::Agent,
 }
 
 impl Engine {
     fn connect(cfg: &ConnectionConfig) -> Result<Engine, String> {
-        match cfg.kind {
-            DbKind::Sqlite => {
+        match cfg.kind.driver() {
+            DbDriver::Sqlite => {
                 if cfg.database.trim().is_empty() {
                     return Err(String::from("请先选择 SQLite 数据库文件"));
                 }
-                let conn = rusqlite::Connection::open(&cfg.database).map_err(|e| e.to_string())?;
+                let conn = if cfg.read_only {
+                    rusqlite::Connection::open_with_flags(
+                        &cfg.database,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(|e| e.to_string())?
+                } else {
+                    rusqlite::Connection::open(&cfg.database).map_err(|e| e.to_string())?
+                };
                 let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
                 Ok(Engine::Sqlite(conn))
             }
-            DbKind::Postgres => {
+            DbDriver::DuckDb => {
+                if cfg.database.trim().is_empty() {
+                    return Err(String::from("请先选择 DuckDB 数据库文件"));
+                }
+                let mut config = duckdb::Config::default();
+                if cfg.read_only {
+                    config = config
+                        .access_mode(duckdb::AccessMode::ReadOnly)
+                        .map_err(|e| e.to_string())?;
+                }
+                let conn = duckdb::Connection::open_with_flags(&cfg.database, config)
+                    .map_err(|e| e.to_string())?;
+                Ok(Engine::DuckDb(conn))
+            }
+            DbDriver::Postgres => {
                 let mut config = postgres::Config::new();
                 config
                     .host(&cfg.host)
@@ -221,12 +362,15 @@ impl Engine {
                 if !cfg.database.is_empty() {
                     config.dbname(&cfg.database);
                 }
+                if cfg.read_only {
+                    config.options("-c default_transaction_read_only=on");
+                }
                 config
                     .connect(postgres::NoTls)
                     .map(Engine::Postgres)
                     .map_err(|e| e.to_string())
             }
-            DbKind::MySql => {
+            DbDriver::MySql => {
                 let opts = mysql::OptsBuilder::new()
                     .ip_or_hostname(Some(cfg.host.clone()))
                     .tcp_port(cfg.port)
@@ -238,26 +382,37 @@ impl Engine {
                 } else {
                     opts.db_name(Some(cfg.database.clone()))
                 };
-                mysql::Conn::new(opts)
-                    .map(Engine::MySql)
-                    .map_err(|e| e.to_string())
+                let mut conn = mysql::Conn::new(opts).map_err(|e| e.to_string())?;
+                if cfg.read_only {
+                    use mysql::prelude::Queryable;
+                    let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY");
+                }
+                Ok(Engine::MySql(conn))
             }
+            DbDriver::SqlServer => Ok(Engine::SqlServer(SqlServerEngine::connect(cfg)?)),
+            DbDriver::ClickHouse => Ok(Engine::ClickHouse(ClickHouseEngine::connect(cfg)?)),
         }
     }
 
-    fn kind(&self) -> DbKind {
+    fn driver(&self) -> DbDriver {
         match self {
-            Engine::Sqlite(_) => DbKind::Sqlite,
-            Engine::Postgres(_) => DbKind::Postgres,
-            Engine::MySql(_) => DbKind::MySql,
+            Engine::Sqlite(_) => DbDriver::Sqlite,
+            Engine::DuckDb(_) => DbDriver::DuckDb,
+            Engine::Postgres(_) => DbDriver::Postgres,
+            Engine::MySql(_) => DbDriver::MySql,
+            Engine::SqlServer(_) => DbDriver::SqlServer,
+            Engine::ClickHouse(_) => DbDriver::ClickHouse,
         }
     }
 
     fn info(&mut self) -> Result<String, String> {
         let sql = match self {
             Engine::Sqlite(_) => "SELECT sqlite_version()",
+            Engine::DuckDb(_) => "SELECT version()",
             Engine::Postgres(_) => "SHOW server_version",
             Engine::MySql(_) => "SELECT VERSION()",
+            Engine::SqlServer(_) => "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(64))",
+            Engine::ClickHouse(_) => "SELECT version()",
         };
         let result = self.query(sql, 1)?;
         Ok(result
@@ -268,10 +423,55 @@ impl Engine {
             .unwrap_or_default())
     }
 
+    /// 数据库运行状态，按名称与取值返回，供详情对话框展示。
+    fn server_info(&mut self) -> Result<Vec<(String, String)>, String> {
+        let sql = match self {
+            Engine::Sqlite(_) => {
+                "SELECT sqlite_version() AS version, (SELECT page_count FROM pragma_page_count) AS pages, (SELECT page_size FROM pragma_page_size) AS page_size, (SELECT freelist_count FROM pragma_freelist_count) AS free_pages"
+            }
+            Engine::DuckDb(_) => "SELECT version() AS version, current_database() AS database",
+            Engine::Postgres(_) => {
+                "SELECT version() AS version, current_database() AS database, pg_size_pretty(pg_database_size(current_database())) AS size, (SELECT count(*)::text FROM pg_stat_activity) AS connections"
+            }
+            Engine::MySql(_) => "SELECT VERSION() AS version, @@hostname AS host, @@port AS port, @@character_set_server AS charset, @@max_connections AS max_connections",
+            Engine::SqlServer(_) => {
+                "SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(64)) AS version, DB_NAME() AS database"
+            }
+            Engine::ClickHouse(_) => "SELECT version() AS version, currentDatabase() AS database",
+        };
+        let result = self.query(sql, 1)?;
+        let row = result.rows.first().cloned().unwrap_or_default();
+        Ok(result
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let label = match column.name.as_str() {
+                    "version" => "版本",
+                    "database" => "当前数据库",
+                    "size" => "库大小",
+                    "connections" => "当前连接数",
+                    "host" => "主机名",
+                    "port" => "端口",
+                    "charset" => "字符集",
+                    "max_connections" => "最大连接数",
+                    "pages" => "总页数",
+                    "page_size" => "页大小",
+                    "free_pages" => "空闲页",
+                    other => other,
+                };
+                (
+                    label.to_string(),
+                    row.get(index).cloned().flatten().unwrap_or_default(),
+                )
+            })
+            .collect())
+    }
+
     /// 对象的建表语句。PostgreSQL 没有直接命令，按列信息拼一份。
     fn ddl(&mut self, schema: &str, table: &str) -> Result<String, String> {
-        match self.kind() {
-            DbKind::Sqlite => {
+        match self.driver() {
+            DbDriver::Sqlite => {
                 let sql = format!(
                     "SELECT sql FROM sqlite_master WHERE name = {} LIMIT 1",
                     sql_str(table)
@@ -283,7 +483,7 @@ impl Engine {
                     .and_then(|row| row.first().cloned().flatten())
                     .unwrap_or_default())
             }
-            DbKind::MySql => {
+            DbDriver::MySql => {
                 let sql = format!(
                     "SHOW CREATE TABLE {}.{}",
                     quote_ident(DbKind::MySql, schema),
@@ -296,37 +496,52 @@ impl Engine {
                     .and_then(|row| row.get(1).cloned().flatten())
                     .unwrap_or_default())
             }
-            DbKind::Postgres => {
+            DbDriver::Postgres => {
                 let columns = self.columns(schema, table)?;
-                let mut parts = Vec::new();
-                for column in &columns {
-                    let mut part = format!(
-                        "{} {}",
-                        quote_ident(DbKind::Postgres, &column.name),
-                        column.data_type
-                    );
-                    if !column.nullable {
-                        part.push_str(" NOT NULL");
-                    }
-                    if let Some(default) = &column.default {
-                        part.push_str(&format!(" DEFAULT {default}"));
-                    }
-                    parts.push(part);
+                Ok(compose_ddl(DbKind::Postgres, schema, table, &columns))
+            }
+            DbDriver::DuckDb => {
+                let sql = format!(
+                    "SELECT sql FROM duckdb_tables() WHERE schema_name = {} AND table_name = {}",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 1)?;
+                let ddl = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+                    .unwrap_or_default();
+                if !ddl.is_empty() {
+                    return Ok(ddl);
                 }
-                let keys: Vec<String> = columns
-                    .iter()
-                    .filter(|column| column.primary_key)
-                    .map(|column| quote_ident(DbKind::Postgres, &column.name))
-                    .collect();
-                if !keys.is_empty() {
-                    parts.push(format!("PRIMARY KEY ({})", keys.join(", ")));
-                }
-                Ok(format!(
-                    "CREATE TABLE {}.{} (\n    {}\n)",
-                    quote_ident(DbKind::Postgres, schema),
-                    quote_ident(DbKind::Postgres, table),
-                    parts.join(",\n    ")
-                ))
+                let sql = format!(
+                    "SELECT sql FROM duckdb_views() WHERE schema_name = {} AND view_name = {}",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 1)?;
+                Ok(result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+                    .unwrap_or_default())
+            }
+            DbDriver::SqlServer => {
+                let columns = self.columns(schema, table)?;
+                Ok(compose_ddl(DbKind::SqlServer, schema, table, &columns))
+            }
+            DbDriver::ClickHouse => {
+                let sql = format!(
+                    "SHOW CREATE TABLE {}",
+                    object_name(DbKind::ClickHouse, schema, table)
+                );
+                let result = self.query(&sql, 1)?;
+                Ok(result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+                    .unwrap_or_default())
             }
         }
     }
@@ -347,6 +562,33 @@ impl Engine {
                 let result = self.query("SHOW DATABASES", 5000)?;
                 Ok(collect_column(&result, 0))
             }
+            Engine::DuckDb(_) => {
+                let result = self.query(
+                    "SELECT DISTINCT schema_name FROM information_schema.schemata \
+                     WHERE schema_name NOT IN ('information_schema', 'pg_catalog') \
+                     ORDER BY schema_name",
+                    1000,
+                )?;
+                Ok(collect_column(&result, 0))
+            }
+            Engine::SqlServer(_) => {
+                let result = self.query(
+                    "SELECT name FROM sys.databases \
+                     WHERE name NOT IN ('master', 'tempdb', 'model', 'msdb') \
+                     ORDER BY name",
+                    5000,
+                )?;
+                Ok(collect_column(&result, 0))
+            }
+            Engine::ClickHouse(_) => {
+                let result = self.query(
+                    "SELECT name FROM system.databases \
+                     WHERE name NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema') \
+                     ORDER BY name",
+                    5000,
+                )?;
+                Ok(collect_column(&result, 0))
+            }
         }
     }
 
@@ -365,6 +607,21 @@ impl Engine {
             Engine::MySql(_) => format!(
                 "SELECT table_name, table_type FROM information_schema.tables \
                  WHERE table_schema = {} ORDER BY table_name",
+                sql_str(schema)
+            ),
+            Engine::DuckDb(_) => format!(
+                "SELECT table_name, table_type FROM information_schema.tables \
+                 WHERE table_schema = {} ORDER BY table_name",
+                sql_str(schema)
+            ),
+            Engine::SqlServer(_) => format!(
+                "SELECT TABLE_NAME, TABLE_TYPE FROM {}.INFORMATION_SCHEMA.TABLES \
+                 WHERE TABLE_SCHEMA = 'dbo' ORDER BY TABLE_NAME",
+                quote_ident(DbKind::SqlServer, schema)
+            ),
+            Engine::ClickHouse(_) => format!(
+                "SELECT name, engine FROM system.tables \
+                 WHERE database = {} ORDER BY name",
                 sql_str(schema)
             ),
         };
@@ -469,6 +726,116 @@ impl Engine {
                     })
                     .collect())
             }
+            Engine::DuckDb(_) => {
+                let sql = format!(
+                    "SELECT c.column_name, c.data_type, c.is_nullable, \
+                        COALESCE(c.column_default, ''), \
+                        EXISTS ( \
+                            SELECT 1 FROM information_schema.table_constraints tc \
+                            JOIN information_schema.key_column_usage kcu \
+                              ON tc.constraint_name = kcu.constraint_name \
+                             AND tc.table_schema = kcu.table_schema \
+                            WHERE tc.constraint_type = 'PRIMARY KEY' \
+                              AND tc.table_schema = c.table_schema \
+                              AND tc.table_name = c.table_name \
+                              AND kcu.column_name = c.column_name \
+                        ) \
+                     FROM information_schema.columns c \
+                     WHERE c.table_schema = {} AND c.table_name = {} \
+                     ORDER BY c.ordinal_position",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                Ok(result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        let default = row.get(3).and_then(|v| v.clone());
+                        Some(ColumnInfo {
+                            name: row.get(0).and_then(|v| v.clone())?,
+                            data_type: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
+                            nullable: row.get(2).and_then(|v| v.as_deref()) == Some("YES"),
+                            default: default.filter(|s| !s.is_empty()),
+                            primary_key: matches!(
+                                row.get(4).and_then(|v| v.as_deref()),
+                                Some("t") | Some("true") | Some("1")
+                            ),
+                        })
+                    })
+                    .collect())
+            }
+            Engine::SqlServer(_) => {
+                let db = quote_ident(DbKind::SqlServer, schema);
+                let sql = format!(
+                    "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE, \
+                        COALESCE(c.COLUMN_DEFAULT, ''), \
+                        CASE WHEN EXISTS ( \
+                            SELECT 1 FROM {db}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                            JOIN {db}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                              ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                             AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA \
+                             AND tc.TABLE_NAME = kcu.TABLE_NAME \
+                            WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' \
+                              AND tc.TABLE_SCHEMA = 'dbo' \
+                              AND tc.TABLE_NAME = c.TABLE_NAME \
+                              AND kcu.COLUMN_NAME = c.COLUMN_NAME \
+                        ) THEN 1 ELSE 0 END \
+                     FROM {db}.INFORMATION_SCHEMA.COLUMNS c \
+                     WHERE c.TABLE_SCHEMA = 'dbo' AND c.TABLE_NAME = {} \
+                     ORDER BY c.ORDINAL_POSITION",
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                Ok(result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        let default = row.get(3).and_then(|v| v.clone());
+                        Some(ColumnInfo {
+                            name: row.get(0).and_then(|v| v.clone())?,
+                            data_type: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
+                            nullable: row.get(2).and_then(|v| v.as_deref()) == Some("YES"),
+                            default: default.filter(|s| !s.is_empty()),
+                            primary_key: row.get(4).and_then(|v| v.as_deref()) == Some("1"),
+                        })
+                    })
+                    .collect())
+            }
+            Engine::ClickHouse(_) => {
+                let sql = format!(
+                    "SELECT name, type, default_expression, is_in_primary_key \
+                     FROM system.columns WHERE database = {} AND table = {} \
+                     ORDER BY position",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                Ok(result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        let raw_type = row.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                        let nullable = raw_type.starts_with("Nullable(");
+                        let data_type = if nullable {
+                            raw_type
+                                .trim_start_matches("Nullable(")
+                                .trim_end_matches(')')
+                                .to_string()
+                        } else {
+                            raw_type
+                        };
+                        let default = row.get(2).and_then(|v| v.clone());
+                        Some(ColumnInfo {
+                            name: row.get(0).and_then(|v| v.clone())?,
+                            data_type,
+                            nullable,
+                            default: default.filter(|s| !s.is_empty()),
+                            primary_key: row.get(3).and_then(|v| v.as_deref()) == Some("1"),
+                        })
+                    })
+                    .collect())
+            }
         }
     }
 
@@ -476,10 +843,499 @@ impl Engine {
         let max_rows = max_rows.max(1);
         match self {
             Engine::Sqlite(conn) => sqlite_query(conn, sql, max_rows),
+            Engine::DuckDb(conn) => duckdb_query(conn, sql, max_rows),
             Engine::Postgres(client) => postgres_query(client, sql, max_rows),
             Engine::MySql(conn) => mysql_query(conn, sql, max_rows),
+            Engine::SqlServer(engine) => engine.query(sql, max_rows),
+            Engine::ClickHouse(engine) => engine.query(sql, max_rows),
         }
     }
+}
+
+// ---------------------------------------------------------------- SQL Server
+
+impl SqlServerEngine {
+    fn connect(cfg: &ConnectionConfig) -> Result<SqlServerEngine, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut config = tiberius::Config::new();
+        config.host(&cfg.host);
+        config.port(cfg.port);
+        if !cfg.database.is_empty() {
+            config.database(&cfg.database);
+        }
+        config.authentication(tiberius::AuthMethod::sql_server(
+            &cfg.user,
+            &cfg.password,
+        ));
+        config.trust_cert();
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let client = runtime.block_on(async move {
+            use tokio_util::compat::TokioAsyncWriteCompatExt;
+            let tcp = tokio::net::TcpStream::connect(&addr)
+                .await
+                .map_err(|e| e.to_string())?;
+            tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+            tiberius::Client::connect(config, tcp.compat_write())
+                .await
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(SqlServerEngine { client, runtime })
+    }
+
+    fn query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
+        if is_sqlserver_mutation(sql) {
+            let sql = sql.to_string();
+            let client = &mut self.client;
+            let affected = self
+                .runtime
+                .block_on(async move {
+                    client
+                        .execute(sql, &[])
+                        .await
+                        .map(|result| result.total())
+                        .map_err(|e| e.to_string())
+                })?
+                .max(0) as u64;
+            return Ok(QueryResult {
+                affected_rows: Some(affected),
+                ..QueryResult::default()
+            });
+        }
+        let sql = sql.to_string();
+        let client = &mut self.client;
+        let results = self
+            .runtime
+            .block_on(async move {
+                client
+                    .simple_query(sql)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_results()
+                    .await
+                    .map_err(|e| e.to_string())
+            })?;
+        let mut result = QueryResult::default();
+        for rows in results {
+            if result.columns.is_empty() {
+                if let Some(row) = rows.first() {
+                    result.columns = row
+                        .columns()
+                        .iter()
+                        .map(|column| ResultColumn {
+                            name: column.name().to_string(),
+                        })
+                        .collect();
+                }
+            } else if !rows.is_empty() {
+                result.notice = Some(String::from("仅显示第一条语句的结果集"));
+                break;
+            }
+            for row in rows {
+                if result.rows.len() >= max_rows {
+                    result.truncated = true;
+                    break;
+                }
+                result
+                    .rows
+                    .push(row.into_iter().map(|data| sqlserver_value(&data)).collect());
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn sqlserver_value(data: &tiberius::ColumnData<'_>) -> Option<String> {
+    use tiberius::ColumnData;
+    match data {
+        ColumnData::U8(v) => v.map(|v| v.to_string()),
+        ColumnData::I16(v) => v.map(|v| v.to_string()),
+        ColumnData::I32(v) => v.map(|v| v.to_string()),
+        ColumnData::I64(v) => v.map(|v| v.to_string()),
+        ColumnData::F32(v) => v.map(|v| v.to_string()),
+        ColumnData::F64(v) => v.map(|v| v.to_string()),
+        ColumnData::Bit(v) => v.map(|v| v.to_string()),
+        ColumnData::String(v) => v.as_ref().map(|v| v.to_string()),
+        ColumnData::Guid(v) => v.map(|v| v.to_string()),
+        ColumnData::Binary(v) => v.as_ref().map(|v| format!("<BLOB {} bytes>", v.len())),
+        ColumnData::Numeric(v) => v.map(|v| v.to_string()),
+        ColumnData::Xml(v) => v.as_ref().map(|v| format!("{:?}", v)),
+        ColumnData::DateTime(v) => v.map(|v| {
+            format!(
+                "{} {}",
+                date_from_days_1970(v.days() as i64 - 25567),
+                clock_text((v.seconds_fragments() as u64 * 1_000_000_000 + 150) / 300, 9)
+            )
+        }),
+        ColumnData::SmallDateTime(v) => v.map(|v| {
+            format!(
+                "{} {}",
+                date_from_days_1970(v.days() as i64 - 25567),
+                clock_text(v.seconds_fragments() as u64 * 60, 0)
+            )
+        }),
+        ColumnData::Time(v) => v.map(|v| clock_text(v.increments(), v.scale())),
+        ColumnData::Date(v) => v.map(|v| date_from_days_1970(v.days() as i64 - 719_162)),
+        ColumnData::DateTime2(v) => v.map(|v| {
+            format!(
+                "{} {}",
+                date_from_days_1970(v.date().days() as i64 - 719_162),
+                clock_text(v.time().increments(), v.time().scale())
+            )
+        }),
+        ColumnData::DateTimeOffset(v) => v.map(|v| {
+            let minutes = v.offset();
+            format!(
+                "{} {}{:+03}:{:02}",
+                date_from_days_1970(v.datetime2().date().days() as i64 - 719_162),
+                clock_text(v.datetime2().time().increments(), v.datetime2().time().scale()),
+                minutes / 60,
+                (minutes % 60).abs()
+            )
+        }),
+    }
+}
+
+/// 只有增删改和 DDL 需要受影响行数，其余走结果集查询。
+fn is_sqlserver_mutation(sql: &str) -> bool {
+    let keyword = first_keyword(sql);
+    matches!(
+        keyword.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
+    )
+}
+
+fn first_keyword(sql: &str) -> String {
+    let mut rest = sql.trim_start();
+    while rest.starts_with("--") {
+        rest = rest.split_once('\n').map(|(_, tail)| tail.trim_start()).unwrap_or("");
+    }
+    rest.split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+        .find(|word| !word.is_empty())
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+// ---------------------------------------------------------------- ClickHouse
+
+impl ClickHouseEngine {
+    fn connect(cfg: &ConnectionConfig) -> Result<ClickHouseEngine, String> {
+        let engine = ClickHouseEngine {
+            url: format!("http://{}:{}/", cfg.host, cfg.port),
+            user: cfg.user.clone(),
+            password: cfg.password.clone(),
+            database: cfg.database.clone(),
+            readonly: cfg.read_only,
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(10))
+                .timeout_read(std::time::Duration::from_secs(120))
+                .build(),
+        };
+        let mut engine = engine;
+        engine.query("SELECT 1", 1)?;
+        Ok(engine)
+    }
+
+    fn query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
+        let mut request = self
+            .agent
+            .post(&self.url)
+            .set("Content-Type", "text/plain; charset=utf-8")
+            .query("default_format", "JSONCompact");
+        if !self.user.is_empty() {
+            request = request.set("X-ClickHouse-User", &self.user);
+        }
+        if !self.password.is_empty() {
+            request = request.set("X-ClickHouse-Key", &self.password);
+        }
+        if !self.database.is_empty() {
+            request = request.query("database", &self.database);
+        }
+        if self.readonly {
+            request = request.query("readonly", "1");
+        }
+        let body = match request.send_string(sql) {
+            Ok(response) => response.into_string().map_err(|e| e.to_string())?,
+            Err(ureq::Error::Status(_, response)) => {
+                let text = response.into_string().unwrap_or_default();
+                return Err(clickhouse_error(&text));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let body = body.trim();
+        if body.is_empty() {
+            return Ok(QueryResult::default());
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(body).map_err(|_| shorten_text(body, 400))?;
+        let mut result = QueryResult::default();
+        if let Some(meta) = value.get("meta").and_then(|meta| meta.as_array()) {
+            result.columns = meta
+                .iter()
+                .map(|column| ResultColumn {
+                    name: column
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect();
+        }
+        if let Some(rows) = value.get("data").and_then(|rows| rows.as_array()) {
+            for row in rows {
+                if result.rows.len() >= max_rows {
+                    result.truncated = true;
+                    break;
+                }
+                let cells = row
+                    .as_array()
+                    .map(|cells| cells.iter().map(json_cell).collect())
+                    .unwrap_or_default();
+                result.rows.push(cells);
+            }
+        }
+        if let Some(statistics) = value.get("statistics") {
+            if result.columns.is_empty() {
+                let written = statistics
+                    .get("written_rows")
+                    .and_then(|rows| rows.as_str())
+                    .and_then(|rows| rows.parse::<u64>().ok());
+                let read = statistics
+                    .get("rows_read")
+                    .and_then(|rows| rows.as_str())
+                    .and_then(|rows| rows.parse::<u64>().ok());
+                result.affected_rows = written.or(read);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn clickhouse_error(body: &str) -> String {
+    let text = body.trim();
+    if let Some(index) = text.find("DB::Exception: ") {
+        let rest = &text[index + "DB::Exception: ".len()..];
+        return shorten_text(rest.lines().next().unwrap_or(rest), 400);
+    }
+    shorten_text(text, 400)
+}
+
+fn json_cell(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Bool(flag) => Some(flag.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------- DuckDB
+
+fn duckdb_query(
+    conn: &mut duckdb::Connection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<QueryResult, String> {
+    let mut statement = conn.prepare(sql).map_err(|e| e.to_string())?;
+    // 非查询语句只执行一次，直接从受影响行数返回，避免重复执行。
+    let keyword = first_keyword(sql);
+    let is_query = matches!(
+        keyword.as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "PRAGMA" | "SUMMARIZE"
+            | "FROM" | "VALUES" | "TABLE" | "CALL"
+    );
+    if !is_query {
+        let affected = statement.execute([]).map_err(|e| e.to_string())?;
+        return Ok(QueryResult {
+            affected_rows: Some(affected as u64),
+            ..QueryResult::default()
+        });
+    }
+    // 先执行一次拿到结果集的列信息。
+    statement.execute([]).map_err(|e| e.to_string())?;
+    let schema = statement.schema();
+    let fields = schema.fields();
+    if fields.is_empty() {
+        return Ok(QueryResult::default());
+    }
+    let mut result = QueryResult {
+        columns: fields
+            .iter()
+            .map(|field| ResultColumn {
+                name: field.name().clone(),
+            })
+            .collect(),
+        ..QueryResult::default()
+    };
+    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+    loop {
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+            break;
+        };
+        if result.rows.len() >= max_rows {
+            result.truncated = true;
+            break;
+        }
+        let mut values = Vec::with_capacity(fields.len());
+        for index in 0..fields.len() {
+            let value = row.get_ref(index).map_err(|e| e.to_string())?;
+            values.push(duckdb_value(value));
+        }
+        result.rows.push(values);
+    }
+    Ok(result)
+}
+
+fn duckdb_value(value: duckdb::types::ValueRef<'_>) -> Option<String> {
+    use duckdb::types::{TimeUnit, ValueRef};
+    Some(match value {
+        ValueRef::Null => return None,
+        ValueRef::Boolean(flag) => flag.to_string(),
+        ValueRef::TinyInt(v) => v.to_string(),
+        ValueRef::SmallInt(v) => v.to_string(),
+        ValueRef::Int(v) => v.to_string(),
+        ValueRef::BigInt(v) => v.to_string(),
+        ValueRef::HugeInt(v) => v.to_string(),
+        ValueRef::UHugeInt(v) => v.to_string(),
+        ValueRef::UTinyInt(v) => v.to_string(),
+        ValueRef::USmallInt(v) => v.to_string(),
+        ValueRef::UInt(v) => v.to_string(),
+        ValueRef::UBigInt(v) => v.to_string(),
+        ValueRef::Float(v) => v.to_string(),
+        ValueRef::Double(v) => v.to_string(),
+        ValueRef::Decimal(v) => v.to_string(),
+        ValueRef::Timestamp(unit, v) => {
+            let micros = match unit {
+                TimeUnit::Second => v.saturating_mul(1_000_000),
+                TimeUnit::Millisecond => v.saturating_mul(1_000),
+                TimeUnit::Microsecond => v,
+                TimeUnit::Nanosecond => v / 1_000,
+            };
+            datetime_from_micros(micros)
+        }
+        ValueRef::Date32(days) => date_from_days_1970(days as i64),
+        ValueRef::Time64(unit, v) => {
+            let micros = match unit {
+                TimeUnit::Second => v.saturating_mul(1_000_000),
+                TimeUnit::Millisecond => v.saturating_mul(1_000),
+                TimeUnit::Microsecond => v,
+                TimeUnit::Nanosecond => v / 1_000,
+            };
+            clock_text(micros as u64, 6)
+        }
+        ValueRef::Interval {
+            months,
+            days,
+            nanos,
+        } => format!("{months} months {days} days {nanos} ns"),
+        ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned(),
+        ValueRef::Blob(blob) => format!("<BLOB {} bytes>", blob.len()),
+        ValueRef::Geometry(blob) => format!("<GEOMETRY {} bytes>", blob.len()),
+        ValueRef::List(..) => String::from("<LIST>"),
+        ValueRef::Enum(..) => String::from("<ENUM>"),
+        ValueRef::Struct(..) => String::from("<STRUCT>"),
+        ValueRef::Array(..) => String::from("<ARRAY>"),
+        ValueRef::Map(..) => String::from("<MAP>"),
+        ValueRef::Union(..) => String::from("<UNION>"),
+        _ => String::from("<UNSUPPORTED>"),
+    })
+}
+
+// ---------------------------------------------------------------- 通用工具
+
+/// 由列信息拼一份 CREATE TABLE，PostgreSQL / SQL Server 共用。
+pub fn compose_ddl(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    columns: &[ColumnInfo],
+) -> String {
+    let mut parts = Vec::new();
+    for column in columns {
+        let mut part = format!(
+            "{} {}",
+            quote_ident(kind, &column.name),
+            column.data_type
+        );
+        if !column.nullable {
+            part.push_str(" NOT NULL");
+        }
+        if let Some(default) = &column.default {
+            part.push_str(&format!(" DEFAULT {default}"));
+        }
+        parts.push(part);
+    }
+    let keys: Vec<String> = columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .map(|column| quote_ident(kind, &column.name))
+        .collect();
+    if !keys.is_empty() {
+        parts.push(format!("PRIMARY KEY ({})", keys.join(", ")));
+    }
+    format!(
+        "CREATE TABLE {}.{} (\n    {}\n)",
+        quote_ident(kind, schema),
+        quote_ident(kind, table),
+        parts.join(",\n    ")
+    )
+}
+
+fn shorten_text(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// 1970-01-01 起的天数转成 `YYYY-MM-DD`。
+fn date_from_days_1970(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// 细微秒数转成 `HH:MM:SS[.ffff]`。
+fn clock_text(micros: u64, scale: u8) -> String {
+    let seconds = micros / 1_000_000;
+    let fraction = micros % 1_000_000;
+    let text = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    );
+    if scale == 0 || fraction == 0 {
+        return text;
+    }
+    let digits = fraction.to_string();
+    let padded = format!("{digits:0>6}");
+    let keep = (scale as usize).min(6);
+    format!("{text}.{}", &padded[..keep])
+}
+
+fn datetime_from_micros(micros: i64) -> String {
+    let days = micros.div_euclid(86_400_000_000);
+    let rest = micros.rem_euclid(86_400_000_000) as u64;
+    format!("{} {}", date_from_days_1970(days), clock_text(rest, 6))
+}
+
+/// 把 1970-01-01 起的天数换成公历年月日。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn sqlite_query(
@@ -668,8 +1524,9 @@ pub fn sql_str(value: &str) -> String {
 
 /// 按数据库类型引用标识符。
 pub fn quote_ident(kind: DbKind, name: &str) -> String {
-    match kind {
-        DbKind::MySql => format!("`{}`", name.replace('`', "``")),
+    match kind.driver() {
+        DbDriver::MySql | DbDriver::ClickHouse => format!("`{}`", name.replace('`', "``")),
+        DbDriver::SqlServer => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
@@ -688,6 +1545,19 @@ pub fn table_select_sql(
     let mut sql = format!("SELECT * FROM {object}");
     if let Some(filter) = filter.map(str::trim).filter(|text| !text.is_empty()) {
         sql.push_str(&format!(" WHERE {filter}"));
+    }
+    if kind.driver() == DbDriver::SqlServer {
+        // SQL Server 没有 LIMIT，分页要用 ORDER BY + OFFSET/FETCH。
+        match sort {
+            Some((column, ascending)) => sql.push_str(&format!(
+                " ORDER BY {} {}",
+                quote_ident(kind, &column),
+                if ascending { "ASC" } else { "DESC" }
+            )),
+            None => sql.push_str(" ORDER BY (SELECT NULL)"),
+        }
+        sql.push_str(&format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"));
+        return sql;
     }
     if let Some((column, ascending)) = sort {
         sql.push_str(&format!(
@@ -712,11 +1582,81 @@ pub fn table_count_sql(kind: DbKind, schema: &str, table: &str, filter: Option<&
 
 /// 带模式限定的对象名，SQLite 的 `main` 会省略。
 pub fn object_name(kind: DbKind, schema: &str, table: &str) -> String {
+    if kind.driver() == DbDriver::SqlServer {
+        // SQL Server 的对象名是 数据库.架构.表。
+        if schema.is_empty() {
+            return quote_ident(kind, table);
+        }
+        return format!(
+            "{}.dbo.{}",
+            quote_ident(kind, schema),
+            quote_ident(kind, table)
+        );
+    }
     let mut object = String::new();
-    if !schema.is_empty() && !(matches!(kind, DbKind::Sqlite) && schema == "main") {
+    if !schema.is_empty() && !(kind.is_file() && schema == "main") {
         object.push_str(&quote_ident(kind, schema));
         object.push('.');
     }
     object.push_str(&quote_ident(kind, table));
     object
+}
+
+/// 生成一条 INSERT 语句，跨连接复制时用。
+pub fn insert_row_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    types: &[String],
+    row: &[Option<String>],
+) -> String {
+    let object = object_name(kind, schema, table);
+    let names: Vec<String> = columns.iter().map(|name| quote_ident(kind, name)).collect();
+    let values: Vec<String> = row
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            let data_type = types.get(index).map(String::as_str).unwrap_or("");
+            sql_literal(kind, data_type, cell.as_deref())
+        })
+        .collect();
+    format!(
+        "INSERT INTO {object} ({}) VALUES ({});",
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+fn sql_literal(kind: DbKind, data_type: &str, value: Option<&str>) -> String {
+    let Some(text) = value else {
+        return String::from("NULL");
+    };
+    let upper = data_type.to_ascii_uppercase();
+    let numeric = upper.contains("INT")
+        || upper.contains("REAL")
+        || upper.contains("DOUBLE")
+        || upper.contains("NUMERIC")
+        || upper.contains("DECIMAL")
+        || upper.contains("FLOAT")
+        || upper.contains("NUMBER")
+        || upper.contains("SERIAL")
+        || upper.contains("MONEY");
+    if numeric && text.parse::<f64>().is_ok() {
+        return text.to_string();
+    }
+    if upper.contains("BOOL") {
+        let flag = matches!(
+            text.to_ascii_lowercase().as_str(),
+            "true" | "1" | "t" | "yes"
+        );
+        return if kind.driver() == DbDriver::SqlServer {
+            if flag { String::from("1") } else { String::from("0") }
+        } else if flag {
+            String::from("TRUE")
+        } else {
+            String::from("FALSE")
+        };
+    }
+    format!("'{}'", text.replace('\'', "''"))
 }
