@@ -7,9 +7,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # 产物兼容的最低 glibc 版本。目标机为银河麒麟 V10 SP1 ARM（glibc 2.31），
-  # 这里取 2.28 留出余量，同时覆盖 RHEL 8 等更老的系统。
-  MIN_GLIBC: "2.28"
+  # 产物兼容的最低 glibc 版本，与银河麒麟 V10 SP1 ARM（glibc 2.31）一致。
+  MIN_GLIBC: "2.31"
 
 jobs:
   linux-x64:

@@ -7,6 +7,7 @@ APP=rustdb-studio
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 ARCH=${DEB_ARCH:-$(dpkg --print-architecture)}
 BIN=${BIN:-target/release/$APP}
+GLIBC_MIN=${MIN_GLIBC:-2.31}
 
 if [ ! -x "$BIN" ]; then
     echo "未找到 $BIN，请先运行 cargo build --release" >&2
@@ -32,7 +33,7 @@ Architecture: $ARCH
 Maintainer: RustDB Studio <rustdb@example.com>
 Section: utils
 Priority: optional
-Depends: libc6 (>= 2.28), libx11-6, libxkbcommon0, libfontconfig1
+Depends: libc6 (>= $GLIBC_MIN), libx11-6, libxkbcommon0, libfontconfig1
 Description: 轻量跨平台数据库 GUI
  基于 CPUI 的 CPU 渲染界面，支持 SQLite、MySQL 与 PostgreSQL。
  提供对象树、SQL 编辑器、结果网格、表数据分页浏览与 CSV 导出。
