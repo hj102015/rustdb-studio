@@ -52,7 +52,6 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             status,
             history,
             history_open,
-            history_height,
             appearance,
             ..
         } = app;
@@ -91,7 +90,6 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                         filter,
                         history,
                         history_open,
-                        history_height,
                         &mut actions,
                     )
                 })
@@ -469,21 +467,31 @@ fn title_bar(
             {
                 actions.push(Action::NewQueryTab(active_connection(active_tab, tabs)));
             }
-            let dark = matches!(appearance, Appearance::Dark);
-            if ui
-                .button("")
-                .icon(if dark { IconName::Sun } else { IconName::Moon })
-                .ghost()
-                .small()
-                .icon_only()
-                .tooltip(if dark {
-                    "切换到浅色"
-                } else {
-                    "切换到深色"
-                })
-                .clicked()
-            {
-                actions.push(Action::SetAppearance(Some(!dark)));
+            let mut mode = match appearance {
+                Appearance::Light => 0u8,
+                Appearance::Dark => 1,
+                Appearance::System => 2,
+            };
+            let switched = ui.segmented(&mut mode).small().children(|ui| {
+                ui.item(0u8, "浅色")
+                    .icon(IconName::Sun)
+                    .icon_only()
+                    .tooltip("浅色主题");
+                ui.item(1u8, "深色")
+                    .icon(IconName::Moon)
+                    .icon_only()
+                    .tooltip("深色主题");
+                ui.item(2u8, "跟随系统")
+                    .icon(IconName::Monitor)
+                    .icon_only()
+                    .tooltip("跟随系统外观");
+            });
+            if switched {
+                actions.push(Action::SetAppearance(match mode {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                }));
             }
             if ui
                 .button("")
@@ -549,7 +557,6 @@ fn sidebar(
     filter: &mut String,
     history: &[HistoryEntry],
     history_open: &mut bool,
-    history_height: &mut f32,
     actions: &mut Vec<Action>,
 ) {
     let t = ui.theme();
@@ -598,21 +605,11 @@ fn sidebar(
                 .children(|ui| {
                     ui.text_input(filter).placeholder("筛选表名…").w_fill();
                 });
-            let open = *history_open;
-            let mut second = if open { *history_height } else { 34.0 };
-            let min = if open { 110.0 } else { 34.0 };
-            let max = if open { 380.0 } else { 34.0 };
-            ui.resizable(&mut second)
-                .vertical()
-                .size_second()
-                .min(min)
-                .max(max)
-                .min_rest(140.0)
-                .first(|ui| tree_area(ui, connections, selected, expanded, filter, actions))
-                .second(|ui| history_block(ui, history, open, actions));
-            if open {
-                *history_height = second;
-            }
+            ui.container(Style::column().w_fill().h_fill())
+                .children(|ui| tree_area(ui, connections, selected, expanded, filter, actions));
+            ui.collapsible(format_args!("SQL 历史 ({})", history.len()))
+                .open(history_open)
+                .children(|ui| history_block(ui, history, actions));
         });
 }
 
@@ -959,74 +956,54 @@ fn table_node(
     });
 }
 
-fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], open: bool, actions: &mut Vec<Action>) {
-    ui.row()
-        .w_fill()
-        .px(10)
-        .py(6)
-        .items_center()
-        .children(|ui| {
-            if ui
-                .button(format_args!(
-                    "SQL 历史 ({}) {}",
-                    history.len(),
-                    if open { "▾" } else { "▸" }
-                ))
-                .ghost()
-                .small()
-                .clicked()
-            {
-                actions.push(Action::ToggleHistory);
-            }
-            ui.spacer();
-            if open && !history.is_empty() {
+fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], actions: &mut Vec<Action>) {
+    if history.is_empty() {
+        ui.container(Style::default().w_fill().px(10).pb(8))
+            .children(|ui| {
+                ui.text("还没有执行过 SQL").muted().text_sm();
+            });
+        return;
+    }
+    ui.row().w_fill().px(10).pb(4).justify_end().children(|ui| {
+        if ui
+            .button("清空")
+            .ghost()
+            .small()
+            .icon(IconName::Trash)
+            .icon_only()
+            .tooltip("清空历史")
+            .clicked()
+        {
+            actions.push(Action::ClearHistory);
+        }
+    });
+    ui.scroll().w_fill().max_h(260).children(|ui| {
+        for (index, entry) in history.iter().enumerate() {
+            let first = entry.sql.lines().next().unwrap_or("").trim();
+            let label = format!(
+                "{} {}",
+                if entry.ok { "✓" } else { "✗" },
+                shorten(first, 42)
+            );
+            ui.container(Style::column().w_fill().py(3)).children(|ui| {
                 if ui
-                    .button("清空")
+                    .button(label)
                     .ghost()
                     .small()
-                    .tooltip("清空历史")
+                    .tooltip(entry.sql.clone())
                     .clicked()
                 {
-                    actions.push(Action::ClearHistory);
+                    actions.push(Action::OpenHistory(index));
                 }
-            }
-        });
-    if open {
-        if history.is_empty() {
-            ui.container(Style::default().w_fill().px(10).pb(8))
-                .children(|ui| {
-                    ui.text("还没有执行过 SQL").muted().text_sm();
-                });
-        } else {
-            ui.scroll().fill().children(|ui| {
-                for (index, entry) in history.iter().enumerate() {
-                    let first = entry.sql.lines().next().unwrap_or("").trim();
-                    let label = format!(
-                        "{} {}",
-                        if entry.ok { "✓" } else { "✗" },
-                        shorten(first, 42)
-                    );
-                    ui.container(Style::column().w_fill().py(3)).children(|ui| {
-                        if ui
-                            .button(label)
-                            .ghost()
-                            .small()
-                            .tooltip(entry.sql.clone())
-                            .clicked()
-                        {
-                            actions.push(Action::OpenHistory(index));
-                        }
-                        ui.text(format_args!(
-                            "{} · {} ms",
-                            entry.conn_name, entry.elapsed_ms
-                        ))
-                        .muted()
-                        .text_sm();
-                    });
-                }
+                ui.text(format_args!(
+                    "{} · {} ms",
+                    entry.conn_name, entry.elapsed_ms
+                ))
+                .muted()
+                .text_sm();
             });
         }
-    }
+    });
 }
 
 fn workspace(
@@ -1100,9 +1077,16 @@ fn welcome(ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
                         actions.push(Action::NewQueryTab(None));
                     }
                 });
-                ui.text("Ctrl+Enter 执行 · Ctrl+T 新建查询 · Ctrl+W 关闭标签页 · F5 刷新")
-                    .muted()
-                    .text_sm();
+                ui.row().gap(5).items_center().children(|ui| {
+                    ui.kbd("Ctrl+Enter");
+                    ui.text("执行").muted().text_sm();
+                    ui.kbd("Ctrl+T");
+                    ui.text("新建查询").muted().text_sm();
+                    ui.kbd("Ctrl+W");
+                    ui.text("关闭标签页").muted().text_sm();
+                    ui.kbd("F5");
+                    ui.text("刷新").muted().text_sm();
+                });
             });
         });
 }
@@ -1196,8 +1180,12 @@ fn tab_toolbar(
                 }
                 TabKind::Table => {
                     if let Some((schema, table)) = &tab.object {
+                        let (schema, table) = (schema.clone(), table.clone());
                         ui.icon(IconName::Table);
-                        ui.text(format_args!("{schema} / {table}")).text_sm();
+                        ui.breadcrumb().children(|ui| {
+                            ui.item(schema);
+                            ui.current(table);
+                        });
                     }
                     if ui
                         .button("")
@@ -1555,42 +1543,19 @@ fn grid(ui: &mut Ui<'_>, tab: &mut Tab, _kind: DbKind, actions: &mut Vec<Action>
 
 fn pagination(ui: &mut Ui<'_>, tab: &mut Tab, actions: &mut Vec<Action>) {
     let id = tab.id;
-    let id_owned = id;
     let rows = tab.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
-    let page = tab.page;
     let page_size = tab.page_size;
+    let total = tab.total;
+    let pages = total.map(|total| total.div_ceil(page_size)).unwrap_or(0);
     let t = ui.theme();
     ui.row()
         .w_fill()
         .px(12)
         .py(5)
-        .gap(8)
+        .gap(10)
         .items_center()
         .bg(t.background.mix(t.foreground, 0.02))
         .children(|ui| {
-            if ui
-                .button("上一页")
-                .small()
-                .outline()
-                .disabled(page == 0 || tab.running)
-                .clicked()
-            {
-                tab.page = tab.page.saturating_sub(1);
-                actions.push(Action::RefreshTab(id_owned));
-            }
-            ui.text(format_args!("第 {} 页", page + 1))
-                .text_sm()
-                .muted();
-            if ui
-                .button("下一页")
-                .small()
-                .outline()
-                .disabled(rows < page_size || tab.running)
-                .clicked()
-            {
-                tab.page += 1;
-                actions.push(Action::RefreshTab(id_owned));
-            }
             ui.text("每页").text_sm().muted();
             let resized = ui.container(Style::row().w(88)).children(|ui| {
                 ui.select(
@@ -1602,10 +1567,23 @@ fn pagination(ui: &mut Ui<'_>, tab: &mut Tab, actions: &mut Vec<Action>) {
             });
             if resized {
                 tab.page = 0;
-                actions.push(Action::RefreshTab(id_owned));
+                actions.push(Action::RefreshTab(id));
+            }
+            ui.vertical_separator();
+            let mut page = tab.page;
+            let changed = ui.pagination(&mut page, pages.max(1)).simple().changed();
+            if changed && !tab.running {
+                tab.page = page;
+                actions.push(Action::RefreshTab(id));
             }
             ui.spacer();
-            ui.text(format_args!("本页 {rows} 行")).text_sm().muted();
+            if let Some(total) = total {
+                ui.text(format_args!("共 {total} 行 · 本页 {rows} 行"))
+                    .text_sm()
+                    .muted();
+            } else {
+                ui.text(format_args!("本页 {rows} 行")).text_sm().muted();
+            }
         });
 }
 
@@ -1944,68 +1922,77 @@ fn connection_dialog(ui: &mut Ui<'_>, dialog: &mut ConnDialog, actions: &mut Vec
         "新建连接"
     };
     let closed = ui.dialog("connection").title(title).children(|ui| {
-        ui.column().w(460).gap(8).children(|ui| {
-            ui.text("名称").text_sm().muted();
-            ui.text_input(&mut dialog.draft.name)
-                .placeholder("例如：本地 SQLite")
-                .w_fill();
-            ui.text("类型").text_sm().muted();
-            let kinds = [
-                (DbKind::Sqlite, "SQLite"),
-                (DbKind::MySql, "MySQL"),
-                (DbKind::Postgres, "PostgreSQL"),
-            ];
-            if ui.select(&mut dialog.draft.kind, &kinds).w_fill().changed() {
-                dialog.draft.port = dialog.draft.kind.default_port();
-            }
-            if matches!(dialog.draft.kind, DbKind::Sqlite) {
-                ui.text("数据库文件").text_sm().muted();
-                ui.row().w_fill().gap(6).children(|ui| {
-                    ui.text_input(&mut dialog.draft.database)
-                        .placeholder("/home/user/data.db")
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.form().children(|ui| {
+                ui.field("名称").children(|ui| {
+                    ui.text_input(&mut dialog.draft.name)
+                        .placeholder("例如：本地 SQLite")
                         .w_fill();
-                    if ui.button("浏览…").clicked() {
-                        ui.show_file_dialog(
-                            "sqlite-file",
-                            FileDialog::open_file()
-                                .title("选择 SQLite 数据库")
-                                .filter("SQLite", &["db", "sqlite", "sqlite3"]),
-                        );
+                });
+                ui.field("类型").children(|ui| {
+                    let kinds = [
+                        (DbKind::Sqlite, "SQLite"),
+                        (DbKind::MySql, "MySQL"),
+                        (DbKind::Postgres, "PostgreSQL"),
+                    ];
+                    if ui.select(&mut dialog.draft.kind, &kinds).w_fill().changed() {
+                        dialog.draft.port = dialog.draft.kind.default_port();
                     }
                 });
-                if let Some(path) = ui
-                    .file_dialog_result("sqlite-file")
-                    .and_then(|paths| paths.first())
-                {
-                    dialog.draft.database = path.display().to_string();
+                if matches!(dialog.draft.kind, DbKind::Sqlite) {
+                    ui.field("数据库文件")
+                        .description("文件不存在时会自动创建")
+                        .children(|ui| {
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                ui.text_input(&mut dialog.draft.database)
+                                    .placeholder("/home/user/data.db")
+                                    .w_fill();
+                                if ui.button("浏览…").clicked() {
+                                    ui.show_file_dialog(
+                                        "sqlite-file",
+                                        FileDialog::open_file()
+                                            .title("选择 SQLite 数据库")
+                                            .filter("SQLite", &["db", "sqlite", "sqlite3"]),
+                                    );
+                                }
+                            });
+                            if let Some(path) = ui
+                                .file_dialog_result("sqlite-file")
+                                .and_then(|paths| paths.first())
+                            {
+                                dialog.draft.database = path.display().to_string();
+                            }
+                        });
+                } else {
+                    ui.field("主机").children(|ui| {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.text_input(&mut dialog.draft.host).w_fill();
+                            ui.container(Style::row().w(110)).children(|ui| {
+                                ui.number_input(&mut dialog.draft.port, 1..=65535).w_fill();
+                            });
+                        });
+                    });
+                    ui.field("用户名").children(|ui| {
+                        ui.text_input(&mut dialog.draft.user)
+                            .placeholder("root")
+                            .w_fill();
+                    });
+                    ui.field("密码").children(|ui| {
+                        ui.text_input(&mut dialog.draft.password)
+                            .password()
+                            .revealable()
+                            .w_fill();
+                    });
+                    ui.field("数据库")
+                        .description("可选，留空使用服务端默认库")
+                        .children(|ui| {
+                            ui.text_input(&mut dialog.draft.database)
+                                .placeholder("默认数据库")
+                                .w_fill();
+                        });
                 }
-                ui.text("文件不存在时会自动创建").muted().text_sm();
-            } else {
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("主机").text_sm().muted();
-                        ui.text_input(&mut dialog.draft.host).w_fill();
-                    });
-                    ui.column().w(110).gap(4).children(|ui| {
-                        ui.text("端口").text_sm().muted();
-                        ui.number_input(&mut dialog.draft.port, 1..=65535).w_fill();
-                    });
-                });
-                ui.text("用户名").text_sm().muted();
-                ui.text_input(&mut dialog.draft.user)
-                    .placeholder("root")
-                    .w_fill();
-                ui.text("密码").text_sm().muted();
-                ui.text_input(&mut dialog.draft.password)
-                    .password()
-                    .revealable()
-                    .w_fill();
-                ui.text("数据库（可选）").text_sm().muted();
-                ui.text_input(&mut dialog.draft.database)
-                    .placeholder("默认数据库")
-                    .w_fill();
-            }
-            ui.checkbox(&mut dialog.draft.save_password, "保存密码到本地");
+            });
+            ui.switch(&mut dialog.draft.save_password, "保存密码到本地");
             if let Some(error) = &dialog.error {
                 ui.alert(error.clone()).danger();
             }
@@ -2264,19 +2251,24 @@ fn add_column_dialog(
         .map(|item| (item.to_string(), item.to_string()))
         .collect();
     ui.dialog("add-column").title("添加列").children(|ui| {
-        ui.column().w(420).gap(8).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
             ui.text(format_args!("{} / {}", editor.schema, editor.table))
                 .text_sm()
                 .muted();
-            ui.text("列名").text_sm().muted();
-            ui.text_input(&mut editor.draft.name).w_fill();
-            ui.text("类型").text_sm().muted();
-            ui.select(&mut editor.draft.data_type, &types).w_fill();
-            ui.checkbox(&mut editor.draft.not_null, "NOT NULL");
-            ui.text("默认值").text_sm().muted();
-            ui.text_input(&mut editor.draft.default)
-                .placeholder("留空表示没有默认值")
-                .w_fill();
+            ui.form().children(|ui| {
+                ui.field("列名").children(|ui| {
+                    ui.text_input(&mut editor.draft.name).w_fill();
+                });
+                ui.field("类型").children(|ui| {
+                    ui.select(&mut editor.draft.data_type, &types).w_fill();
+                });
+                ui.field("默认值")
+                    .description("留空表示没有默认值")
+                    .children(|ui| {
+                        ui.text_input(&mut editor.draft.default).w_fill();
+                    });
+            });
+            ui.switch(&mut editor.draft.not_null, "NOT NULL");
             if let Some(error) = &editor.error {
                 ui.alert(error.clone()).danger();
             }
@@ -2297,12 +2289,15 @@ fn rename_dialog(ui: &mut Ui<'_>, draft: &mut Option<RenameTable>, actions: &mut
         return;
     };
     ui.dialog("rename-table").title("重命名表").children(|ui| {
-        ui.column().w(420).gap(8).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
             ui.text(format_args!("{} / {}", draft.schema, draft.table))
                 .text_sm()
                 .muted();
-            ui.text("新表名").text_sm().muted();
-            ui.text_input(&mut draft.name).w_fill();
+            ui.form().children(|ui| {
+                ui.field("新表名").children(|ui| {
+                    ui.text_input(&mut draft.name).w_fill();
+                });
+            });
             if let Some(error) = &draft.error {
                 ui.alert(error.clone()).danger();
             }

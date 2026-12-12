@@ -108,7 +108,6 @@ pub struct Studio {
     pub inspector_width: f32,
     pub show_inspector: bool,
     pub editor_height: f32,
-    pub history_height: f32,
     pub dialog: ConnDialog,
     pub confirm: Option<Confirm>,
     pub row_editor: Option<RowEditor>,
@@ -148,7 +147,6 @@ impl Studio {
             inspector_width: 296.0,
             show_inspector: true,
             editor_height: 260.0,
-            history_height: 190.0,
             dialog: ConnDialog {
                 editing: None,
                 draft: ConnectionConfig::new(0),
@@ -430,6 +428,11 @@ impl Studio {
                 });
                 self.pending_dialog = Some("ddl");
             }
+            Event::Count { tab, total } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    tab.total = Some(total);
+                }
+            }
         }
     }
 
@@ -533,6 +536,13 @@ impl Studio {
                 (sql, tab.page_size)
             }
         };
+        let count_sql = if tab.kind == TabKind::Table {
+            tab.object
+                .as_ref()
+                .map(|(schema, table)| db::table_count_sql(kind, schema, table, Some(&tab.filter)))
+        } else {
+            None
+        };
         let request = self.alloc_request();
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.running = true;
@@ -546,6 +556,9 @@ impl Studio {
                 sql,
                 max_rows,
             });
+            if let Some(sql) = count_sql {
+                conn.send(Request::Count { tab: tab_id, sql });
+            }
         }
         self.status = String::from("正在执行…");
     }

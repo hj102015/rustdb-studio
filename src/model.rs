@@ -193,6 +193,8 @@ pub struct Tab {
     pub limit: usize,
     /// 表数据标签页的 WHERE 条件。
     pub filter: String,
+    /// 满足筛选条件的总行数，未知时为 `None`。
+    pub total: Option<usize>,
     /// 表格中选中的行。
     pub selected_rows: BTreeSet<usize>,
     /// 正在执行的语句是增删改，完成后自动刷新数据。
@@ -218,6 +220,7 @@ impl Tab {
             page_size: 100,
             limit: 1000,
             filter: String::new(),
+            total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,
         }
@@ -241,6 +244,7 @@ impl Tab {
             page_size: 100,
             limit: 1000,
             filter: String::new(),
+            total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,
         }
@@ -406,8 +410,8 @@ pub enum Action {
     CopyText(String),
     ToggleInspector,
     SetAppearance(Option<bool>),
-    ToggleHistory,
     OpenHistory(usize),
+    ToggleHistory,
     ClearHistory,
     ShowAbout,
     SaveConnection {

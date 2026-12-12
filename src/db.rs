@@ -36,6 +36,11 @@ pub enum Request {
         schema: String,
         table: String,
     },
+    /// 统计表数据行数，结果回到对应标签页。
+    Count {
+        tab: u64,
+        sql: String,
+    },
 }
 
 /// 后台线程返回的事件。
@@ -70,6 +75,10 @@ pub enum Event {
         schema: String,
         table: String,
         sql: String,
+    },
+    Count {
+        tab: u64,
+        total: usize,
     },
     Notice {
         message: String,
@@ -154,6 +163,19 @@ impl Worker {
                     Request::Ddl { schema, table } => match engine.ddl(&schema, &table) {
                         Ok(sql) => Some(Event::Ddl { schema, table, sql }),
                         Err(message) => Some(Event::Notice { message }),
+                    },
+                    Request::Count { tab, sql } => match engine.query(&sql, 1) {
+                        Ok(result) => {
+                            let total = result
+                                .rows
+                                .first()
+                                .and_then(|row| row.first())
+                                .and_then(|cell| cell.as_deref())
+                                .and_then(|text| text.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            Some(Event::Count { tab, total })
+                        }
+                        Err(_) => None,
                     },
                 };
                 if let Some(event) = event {
@@ -675,6 +697,16 @@ pub fn table_select_sql(
         ));
     }
     sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    sql
+}
+
+/// 表数据的行数统计语句。
+pub fn table_count_sql(kind: DbKind, schema: &str, table: &str, filter: Option<&str>) -> String {
+    let object = object_name(kind, schema, table);
+    let mut sql = format!("SELECT COUNT(*) FROM {object}");
+    if let Some(filter) = filter.map(str::trim).filter(|text| !text.is_empty()) {
+        sql.push_str(&format!(" WHERE {filter}"));
+    }
     sql
 }
 
