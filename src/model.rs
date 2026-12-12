@@ -1,5 +1,7 @@
 //! 应用数据模型：连接配置、对象树、查询结果与标签页。
 
+use std::collections::BTreeSet;
+
 use cpui::Sort;
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +191,12 @@ pub struct Tab {
     pub page: usize,
     pub page_size: usize,
     pub limit: usize,
+    /// 表数据标签页的 WHERE 条件。
+    pub filter: String,
+    /// 表格中选中的行。
+    pub selected_rows: BTreeSet<usize>,
+    /// 正在执行的语句是增删改，完成后自动刷新数据。
+    pub mutation: bool,
 }
 
 impl Tab {
@@ -209,6 +217,9 @@ impl Tab {
             page: 0,
             page_size: 100,
             limit: 1000,
+            filter: String::new(),
+            selected_rows: BTreeSet::new(),
+            mutation: false,
         }
     }
 
@@ -229,6 +240,9 @@ impl Tab {
             page: 0,
             page_size: 100,
             limit: 1000,
+            filter: String::new(),
+            selected_rows: BTreeSet::new(),
+            mutation: false,
         }
     }
 }
@@ -258,6 +272,119 @@ pub struct HistoryEntry {
     pub ok: bool,
 }
 
+/// 新建表时可选的列类型，各数据库会做必要的等价替换。
+pub const COLUMN_TYPES: [&str; 11] = [
+    "INTEGER",
+    "BIGINT",
+    "VARCHAR(255)",
+    "TEXT",
+    "REAL",
+    "DOUBLE",
+    "DECIMAL(10,2)",
+    "BOOLEAN",
+    "DATE",
+    "TIMESTAMP",
+    "BLOB",
+];
+
+/// 新建表 / 添加列时的一列草稿。
+#[derive(Clone, Debug)]
+pub struct ColumnDraft {
+    pub name: String,
+    pub data_type: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub default: String,
+}
+
+impl ColumnDraft {
+    pub fn new(index: usize) -> ColumnDraft {
+        ColumnDraft {
+            name: format!("column_{}", index + 1),
+            data_type: String::from("INTEGER"),
+            primary_key: index == 0,
+            not_null: false,
+            default: String::new(),
+        }
+    }
+}
+
+/// 新建表的表设计器。
+#[derive(Clone, Debug)]
+pub struct TableDesigner {
+    pub conn: u64,
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<ColumnDraft>,
+    pub error: Option<String>,
+}
+
+/// 添加列对话框。
+#[derive(Clone, Debug)]
+pub struct ColumnEditor {
+    pub conn: u64,
+    pub schema: String,
+    pub table: String,
+    pub draft: ColumnDraft,
+    pub error: Option<String>,
+}
+
+/// 重命名表对话框。
+#[derive(Clone, Debug)]
+pub struct RenameTable {
+    pub conn: u64,
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+    pub error: Option<String>,
+}
+
+/// 建表语句查看对话框。
+#[derive(Clone, Debug)]
+pub struct DdlView {
+    pub title: String,
+    pub sql: String,
+}
+
+/// 行编辑器：编辑已有行或插入新行。
+#[derive(Clone, Debug)]
+pub struct RowEditor {
+    pub tab: u64,
+    /// 为真时插入新行，否则更新 `row` 指向的行。
+    pub insert: bool,
+    pub columns: Vec<ColumnInfo>,
+    /// 每个字段的值，`None` 表示 NULL。
+    pub values: Vec<Option<String>>,
+    /// 插入时是否写入该字段，未勾选的字段交给数据库默认值。
+    pub include: Vec<bool>,
+    /// 更新时用于定位原行的主键值。
+    pub identity: Vec<(String, Option<String>)>,
+    pub error: Option<String>,
+}
+
+/// 需要用户确认的破坏性操作。
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    DeleteConnection(u64),
+    DropTable {
+        conn: u64,
+        schema: String,
+        table: String,
+    },
+    TruncateTable {
+        conn: u64,
+        schema: String,
+        table: String,
+    },
+    DropColumn {
+        conn: u64,
+        schema: String,
+        table: String,
+        column: String,
+    },
+    DeleteRows(u64),
+}
+
 /// 界面里触发、稍后统一执行的动作，避免绘制过程中重复借用状态。
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -265,8 +392,7 @@ pub enum Action {
     EditConnection(u64),
     Connect(u64),
     Disconnect(u64),
-    DeleteConnection(u64),
-    AskDelete(u64),
+    AskDeleteConnection(u64),
     RefreshConnection(u64),
     RefreshSchema(u64, String),
     RefreshTable(u64, String, String),
@@ -284,5 +410,27 @@ pub enum Action {
     OpenHistory(usize),
     ClearHistory,
     ShowAbout,
-    SaveConnection { connect: bool },
+    SaveConnection {
+        connect: bool,
+    },
+    /// 打开行编辑器；`row` 为结果集里的行号。
+    EditRow(u64, usize),
+    InsertRow(u64),
+    DuplicateRow(u64, usize),
+    /// 删除表格中选中的行。
+    AskDeleteRows(u64),
+    SubmitRow,
+    /// 表结构操作。
+    NewTable(u64, String),
+    SaveNewTable,
+    AskDropTable(u64, String, String),
+    AskTruncateTable(u64, String, String),
+    AskDropColumn(u64, String, String, String),
+    OpenAddColumn(u64, String, String),
+    SaveAddColumn,
+    OpenRenameTable(u64, String, String),
+    SaveRenameTable,
+    ShowDdl(u64, String, String),
+    /// 用户确认后的破坏性操作。
+    Confirmed(Confirm),
 }

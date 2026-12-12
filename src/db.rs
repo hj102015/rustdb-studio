@@ -25,6 +25,17 @@ pub enum Request {
         sql: String,
         max_rows: usize,
     },
+    /// 执行不需要结果集的语句，例如建表、删表。
+    Exec {
+        sql: String,
+        schema: Option<String>,
+        table: Option<String>,
+    },
+    /// 读取对象的建表语句。
+    Ddl {
+        schema: String,
+        table: String,
+    },
 }
 
 /// 后台线程返回的事件。
@@ -49,6 +60,16 @@ pub enum Event {
     QueryDone {
         request: u64,
         result: QueryResult,
+    },
+    Executed {
+        schema: Option<String>,
+        table: Option<String>,
+        message: String,
+    },
+    Ddl {
+        schema: String,
+        table: String,
+        sql: String,
     },
     Notice {
         message: String,
@@ -116,6 +137,24 @@ impl Worker {
                             }),
                         }
                     }
+                    Request::Exec { sql, schema, table } => match engine.query(&sql, 1) {
+                        Ok(result) => {
+                            let message = match result.affected_rows {
+                                Some(affected) => format!("执行成功，影响 {affected} 行"),
+                                None => String::from("执行成功"),
+                            };
+                            Some(Event::Executed {
+                                schema,
+                                table,
+                                message,
+                            })
+                        }
+                        Err(message) => Some(Event::Notice { message }),
+                    },
+                    Request::Ddl { schema, table } => match engine.ddl(&schema, &table) {
+                        Ok(sql) => Some(Event::Ddl { schema, table, sql }),
+                        Err(message) => Some(Event::Notice { message }),
+                    },
                 };
                 if let Some(event) = event {
                     if events.send(event).is_err() {
@@ -184,6 +223,14 @@ impl Engine {
         }
     }
 
+    fn kind(&self) -> DbKind {
+        match self {
+            Engine::Sqlite(_) => DbKind::Sqlite,
+            Engine::Postgres(_) => DbKind::Postgres,
+            Engine::MySql(_) => DbKind::MySql,
+        }
+    }
+
     fn info(&mut self) -> Result<String, String> {
         let sql = match self {
             Engine::Sqlite(_) => "SELECT sqlite_version()",
@@ -197,6 +244,69 @@ impl Engine {
             .and_then(|row| row.first())
             .and_then(|cell| cell.clone())
             .unwrap_or_default())
+    }
+
+    /// 对象的建表语句。PostgreSQL 没有直接命令，按列信息拼一份。
+    fn ddl(&mut self, schema: &str, table: &str) -> Result<String, String> {
+        match self.kind() {
+            DbKind::Sqlite => {
+                let sql = format!(
+                    "SELECT sql FROM sqlite_master WHERE name = {} LIMIT 1",
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 1)?;
+                Ok(result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+                    .unwrap_or_default())
+            }
+            DbKind::MySql => {
+                let sql = format!(
+                    "SHOW CREATE TABLE {}.{}",
+                    quote_ident(DbKind::MySql, schema),
+                    quote_ident(DbKind::MySql, table)
+                );
+                let result = self.query(&sql, 1)?;
+                Ok(result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(1).cloned().flatten())
+                    .unwrap_or_default())
+            }
+            DbKind::Postgres => {
+                let columns = self.columns(schema, table)?;
+                let mut parts = Vec::new();
+                for column in &columns {
+                    let mut part = format!(
+                        "{} {}",
+                        quote_ident(DbKind::Postgres, &column.name),
+                        column.data_type
+                    );
+                    if !column.nullable {
+                        part.push_str(" NOT NULL");
+                    }
+                    if let Some(default) = &column.default {
+                        part.push_str(&format!(" DEFAULT {default}"));
+                    }
+                    parts.push(part);
+                }
+                let keys: Vec<String> = columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .map(|column| quote_ident(DbKind::Postgres, &column.name))
+                    .collect();
+                if !keys.is_empty() {
+                    parts.push(format!("PRIMARY KEY ({})", keys.join(", ")));
+                }
+                Ok(format!(
+                    "CREATE TABLE {}.{} (\n    {}\n)",
+                    quote_ident(DbKind::Postgres, schema),
+                    quote_ident(DbKind::Postgres, table),
+                    parts.join(",\n    ")
+                ))
+            }
+        }
     }
 
     fn schemas(&mut self) -> Result<Vec<String>, String> {
@@ -550,14 +660,13 @@ pub fn table_select_sql(
     limit: usize,
     offset: usize,
     sort: Option<(String, bool)>,
+    filter: Option<&str>,
 ) -> String {
-    let mut object = String::new();
-    if !schema.is_empty() && !(matches!(kind, DbKind::Sqlite) && schema == "main") {
-        object.push_str(&quote_ident(kind, schema));
-        object.push('.');
-    }
-    object.push_str(&quote_ident(kind, table));
+    let object = object_name(kind, schema, table);
     let mut sql = format!("SELECT * FROM {object}");
+    if let Some(filter) = filter.map(str::trim).filter(|text| !text.is_empty()) {
+        sql.push_str(&format!(" WHERE {filter}"));
+    }
     if let Some((column, ascending)) = sort {
         sql.push_str(&format!(
             " ORDER BY {} {}",
@@ -567,4 +676,15 @@ pub fn table_select_sql(
     }
     sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
     sql
+}
+
+/// 带模式限定的对象名，SQLite 的 `main` 会省略。
+pub fn object_name(kind: DbKind, schema: &str, table: &str) -> String {
+    let mut object = String::new();
+    if !schema.is_empty() && !(matches!(kind, DbKind::Sqlite) && schema == "main") {
+        object.push_str(&quote_ident(kind, schema));
+        object.push('.');
+    }
+    object.push_str(&quote_ident(kind, table));
+    object
 }
