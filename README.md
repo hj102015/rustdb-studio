@@ -119,4 +119,4 @@ bash scripts/build-kylin-arm.sh
 
 ## 许可
 
-MIT OR Apache-2.0
+Apache-2.0
