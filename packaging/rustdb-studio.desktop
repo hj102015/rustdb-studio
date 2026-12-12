@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RustDB Studio
+Name[zh_CN]=RustDB 数据库工具
+Comment=Lightweight cross-platform database GUI
+Comment[zh_CN]=轻量跨平台数据库 GUI（SQLite / MySQL / PostgreSQL）
+Exec=rustdb-studio
+Icon=rustdb-studio
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;sqlite;mysql;postgresql;database;
+StartupWMClass=rustdb-studio
