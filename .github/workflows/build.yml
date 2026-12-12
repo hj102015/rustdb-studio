@@ -16,9 +16,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install zig
-        uses: mlugg/setup-zig@v1
-        with:
-          version: "0.14.1"
+        env:
+          ZIG_VERSION: "0.14.1"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)  export ZIG_PLATFORM=x86_64-linux ;;
+            aarch64) export ZIG_PLATFORM=aarch64-linux ;;
+            *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          # 从官方 index.json 取对应架构的 tarball 地址，避免硬编码文件名
+          url=$(python3 - <<'PY'
+          import json, os, urllib.request
+          idx = json.load(urllib.request.urlopen("https://ziglang.org/download/index.json"))
+          print(idx[os.environ["ZIG_VERSION"]][os.environ["ZIG_PLATFORM"]]["tarball"])
+          PY
+          )
+          echo "downloading $url"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+          echo "/tmp/zig" >> "$GITHUB_PATH"
+          zig version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
@@ -55,9 +73,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install zig
-        uses: mlugg/setup-zig@v1
-        with:
-          version: "0.14.1"
+        env:
+          ZIG_VERSION: "0.14.1"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)  export ZIG_PLATFORM=x86_64-linux ;;
+            aarch64) export ZIG_PLATFORM=aarch64-linux ;;
+            *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+          # 从官方 index.json 取对应架构的 tarball 地址，避免硬编码文件名
+          url=$(python3 - <<'PY'
+          import json, os, urllib.request
+          idx = json.load(urllib.request.urlopen("https://ziglang.org/download/index.json"))
+          print(idx[os.environ["ZIG_VERSION"]][os.environ["ZIG_PLATFORM"]]["tarball"])
+          PY
+          )
+          echo "downloading $url"
+          curl -fsSL "$url" -o /tmp/zig.tar.xz
+          mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+          echo "/tmp/zig" >> "$GITHUB_PATH"
+          zig version
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
@@ -96,9 +132,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - name: Package
-        run: Compress-Archive -Path target/release/rustdb-studio.exe -DestinationPath dist/rustdb-studio-windows-x64.zip -Force
+      - name: Build & Package
+        shell: pwsh
+        run: .\scripts\build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: rustdb-studio-windows-x64
