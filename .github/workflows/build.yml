@@ -35,6 +35,8 @@ jobs:
           echo "downloading $url"
           curl -fsSL "$url" -o /tmp/zig.tar.xz
           mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+          # GITHUB_PATH 只对后续步骤生效，当前步骤需自己加进 PATH
+          export PATH="/tmp/zig:$PATH"
           echo "/tmp/zig" >> "$GITHUB_PATH"
           zig version
       - uses: dtolnay/rust-toolchain@stable
@@ -92,6 +94,8 @@ jobs:
           echo "downloading $url"
           curl -fsSL "$url" -o /tmp/zig.tar.xz
           mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+          # GITHUB_PATH 只对后续步骤生效，当前步骤需自己加进 PATH
+          export PATH="/tmp/zig:$PATH"
           echo "/tmp/zig" >> "$GITHUB_PATH"
           zig version
       - uses: dtolnay/rust-toolchain@stable
