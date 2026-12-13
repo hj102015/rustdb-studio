@@ -10,7 +10,8 @@ use std::time::Instant;
 use cpui::Waker;
 
 use crate::model::{
-    ColumnInfo, ConnectionConfig, DbDriver, DbKind, QueryResult, ResultColumn, TableEntry,
+    ColumnInfo, ConnectionConfig, DbDriver, DbKind, ForeignKeyInfo, IndexInfo, QueryResult,
+    ResultColumn, TableEntry,
 };
 
 /// 后台线程收到的请求。
@@ -20,6 +21,11 @@ pub enum Request {
         schema: String,
     },
     LoadColumns {
+        schema: String,
+        table: String,
+    },
+    /// 读取表的索引与外键。
+    LoadIndexes {
         schema: String,
         table: String,
     },
@@ -81,6 +87,13 @@ pub enum Event {
         schema: String,
         table: String,
         columns: Vec<ColumnInfo>,
+    },
+    /// 表的索引与外键。
+    Indexes {
+        schema: String,
+        table: String,
+        indexes: Vec<IndexInfo>,
+        foreign_keys: Vec<ForeignKeyInfo>,
     },
     QueryDone {
         request: u64,
@@ -224,6 +237,17 @@ impl Worker {
                                 schema,
                                 table,
                                 columns,
+                            }),
+                            Err(message) => Some(Event::Notice { message }),
+                        }
+                    }
+                    Request::LoadIndexes { schema, table } => {
+                        match engine.indexes(&schema, &table) {
+                            Ok((indexes, foreign_keys)) => Some(Event::Indexes {
+                                schema,
+                                table,
+                                indexes,
+                                foreign_keys,
                             }),
                             Err(message) => Some(Event::Notice { message }),
                         }
@@ -909,6 +933,287 @@ impl Engine {
         }
     }
 
+    /// 读取表的索引与外键。不支持的数据库返回空列表。
+    fn indexes(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<(Vec<IndexInfo>, Vec<ForeignKeyInfo>), String> {
+        match self {
+            Engine::Sqlite(_) => {
+                let list = self.query(&format!("PRAGMA index_list({})", sql_str(table)), 10_000)?;
+                let mut indexes = Vec::new();
+                for row in &list.rows {
+                    let Some(name) = row.get(1).and_then(|value| value.clone()) else {
+                        continue;
+                    };
+                    let unique = row.get(2).and_then(|value| value.as_deref()) == Some("1");
+                    let origin = row.get(3).and_then(|value| value.as_deref()).unwrap_or("");
+                    let info =
+                        self.query(&format!("PRAGMA index_info({})", sql_str(&name)), 10_000)?;
+                    indexes.push(IndexInfo {
+                        columns: info
+                            .rows
+                            .iter()
+                            .filter_map(|row| row.get(2).and_then(|value| value.clone()))
+                            .collect(),
+                        name,
+                        unique,
+                        primary: origin == "pk",
+                    });
+                }
+                let fks = self.query(
+                    &format!("PRAGMA foreign_key_list({})", sql_str(table)),
+                    10_000,
+                )?;
+                let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
+                for row in &fks.rows {
+                    let id = row.first().and_then(|value| value.clone()).unwrap_or_default();
+                    let key = format!("fk_{id}");
+                    let ref_table = row.get(2).and_then(|value| value.clone()).unwrap_or_default();
+                    let from = row.get(3).and_then(|value| value.clone()).unwrap_or_default();
+                    let to = row.get(4).and_then(|value| value.clone()).unwrap_or_default();
+                    match foreign_keys.iter_mut().find(|fk| fk.name == key) {
+                        Some(fk) => {
+                            fk.columns.push(from);
+                            fk.ref_columns.push(to);
+                        }
+                        None => foreign_keys.push(ForeignKeyInfo {
+                            name: key,
+                            columns: vec![from],
+                            ref_table,
+                            ref_columns: vec![to],
+                        }),
+                    }
+                }
+                Ok((indexes, foreign_keys))
+            }
+            Engine::Postgres(_) => {
+                let sql = format!(
+                    "SELECT i.relname, ix.indisunique, ix.indisprimary, \
+                        (SELECT string_agg(pg_get_indexdef(ix.indexrelid, k + 1, true), ', ' ORDER BY k) \
+                           FROM generate_subscripts(ix.indkey, 1) AS k) AS columns \
+                     FROM pg_class t \
+                     JOIN pg_namespace ns ON ns.oid = t.relnamespace \
+                     JOIN pg_index ix ON t.oid = ix.indrelid \
+                     JOIN pg_class i ON i.oid = ix.indexrelid \
+                     WHERE ns.nspname = {} AND t.relname = {} \
+                     ORDER BY ix.indisprimary DESC, i.relname",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let indexes = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(IndexInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: split_list(row.get(3).and_then(|value| value.as_deref())),
+                            unique: truthy(row.get(1).and_then(|value| value.as_deref())),
+                            primary: truthy(row.get(2).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                let sql = format!(
+                    "SELECT con.conname, \
+                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                           FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                           JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum) AS columns, \
+                        rt.relname, \
+                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                           FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                           JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum) AS ref_columns \
+                     FROM pg_constraint con \
+                     JOIN pg_class t ON t.oid = con.conrelid \
+                     JOIN pg_namespace ns ON ns.oid = t.relnamespace \
+                     JOIN pg_class rt ON rt.oid = con.confrelid \
+                     WHERE con.contype = 'f' AND ns.nspname = {} AND t.relname = {} \
+                     ORDER BY con.conname",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let foreign_keys = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(ForeignKeyInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: split_list(row.get(1).and_then(|value| value.as_deref())),
+                            ref_table: row.get(2).and_then(|value| value.clone()).unwrap_or_default(),
+                            ref_columns: split_list(row.get(3).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                Ok((indexes, foreign_keys))
+            }
+            Engine::MySql(_) => {
+                let sql = format!(
+                    "SELECT index_name, non_unique, \
+                        GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') \
+                     FROM information_schema.statistics \
+                     WHERE table_schema = {} AND table_name = {} \
+                     GROUP BY index_name, non_unique \
+                     ORDER BY index_name = 'PRIMARY' DESC, index_name",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let indexes = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        let name = row.first().and_then(|value| value.clone())?;
+                        Some(IndexInfo {
+                            primary: name == "PRIMARY",
+                            unique: row.get(1).and_then(|value| value.as_deref()) == Some("0"),
+                            columns: split_list(row.get(2).and_then(|value| value.as_deref())),
+                            name,
+                        })
+                    })
+                    .collect();
+                let sql = format!(
+                    "SELECT constraint_name, \
+                        GROUP_CONCAT(column_name ORDER BY ordinal_position SEPARATOR ', '), \
+                        referenced_table_name, \
+                        GROUP_CONCAT(referenced_column_name ORDER BY ordinal_position SEPARATOR ', ') \
+                     FROM information_schema.key_column_usage \
+                     WHERE table_schema = {} AND table_name = {} AND referenced_table_name IS NOT NULL \
+                     GROUP BY constraint_name, referenced_table_name \
+                     ORDER BY constraint_name",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let foreign_keys = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(ForeignKeyInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: split_list(row.get(1).and_then(|value| value.as_deref())),
+                            ref_table: row.get(2).and_then(|value| value.clone()).unwrap_or_default(),
+                            ref_columns: split_list(row.get(3).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                Ok((indexes, foreign_keys))
+            }
+            Engine::DuckDb(_) => {
+                let sql = format!(
+                    "SELECT index_name, is_unique, is_primary, CAST(expressions AS VARCHAR) \
+                     FROM duckdb_indexes() WHERE schema_name = {} AND table_name = {} \
+                     ORDER BY index_name",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let indexes = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(IndexInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: cells_to_columns(row.get(3).and_then(|value| value.as_deref())),
+                            unique: truthy(row.get(1).and_then(|value| value.as_deref())),
+                            primary: truthy(row.get(2).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                Ok((indexes, Vec::new()))
+            }
+            Engine::SqlServer(_) => {
+                let db = quote_ident(DbKind::SqlServer, schema);
+                let sql = format!(
+                    "SELECT i.name, i.is_unique, i.is_primary_key, \
+                        STUFF((SELECT ', ' + c.name FROM {db}.sys.index_columns ic \
+                               JOIN {db}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                               WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                                 AND ic.is_included_column = 0 \
+                               ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 2, '') \
+                     FROM {db}.sys.indexes i \
+                     JOIN {db}.sys.tables t ON t.object_id = i.object_id \
+                     JOIN {db}.sys.schemas s ON s.schema_id = t.schema_id \
+                     WHERE s.name = 'dbo' AND t.name = {} AND i.name IS NOT NULL \
+                     ORDER BY i.is_primary_key DESC, i.name",
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let indexes = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(IndexInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: split_list(row.get(3).and_then(|value| value.as_deref())),
+                            unique: truthy(row.get(1).and_then(|value| value.as_deref())),
+                            primary: truthy(row.get(2).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                let sql = format!(
+                    "SELECT fk.name, \
+                        STUFF((SELECT ', ' + c.name FROM {db}.sys.foreign_key_columns fkc \
+                               JOIN {db}.sys.columns c ON c.object_id = fkc.parent_object_id \
+                                 AND c.column_id = fkc.parent_column_id \
+                               WHERE fkc.constraint_object_id = fk.object_id \
+                               ORDER BY fkc.constraint_column_id FOR XML PATH('')), 1, 2, ''), \
+                        OBJECT_NAME(fk.referenced_object_id), \
+                        STUFF((SELECT ', ' + c.name FROM {db}.sys.foreign_key_columns fkc \
+                               JOIN {db}.sys.columns c ON c.object_id = fkc.referenced_object_id \
+                                 AND c.column_id = fkc.referenced_column_id \
+                               WHERE fkc.constraint_object_id = fk.object_id \
+                               ORDER BY fkc.constraint_column_id FOR XML PATH('')), 1, 2, '') \
+                     FROM {db}.sys.foreign_keys fk \
+                     JOIN {db}.sys.tables t ON t.object_id = fk.parent_object_id \
+                     WHERE t.name = {} ORDER BY fk.name",
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let foreign_keys = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(ForeignKeyInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: split_list(row.get(1).and_then(|value| value.as_deref())),
+                            ref_table: row.get(2).and_then(|value| value.clone()).unwrap_or_default(),
+                            ref_columns: split_list(row.get(3).and_then(|value| value.as_deref())),
+                        })
+                    })
+                    .collect();
+                Ok((indexes, foreign_keys))
+            }
+            Engine::ClickHouse(_) => {
+                let sql = format!(
+                    "SELECT name, expr FROM system.data_skipping_indices \
+                     WHERE database = {} AND table = {} ORDER BY name",
+                    sql_str(schema),
+                    sql_str(table)
+                );
+                let result = self.query(&sql, 10_000)?;
+                let indexes = result
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        Some(IndexInfo {
+                            name: row.first().and_then(|value| value.clone())?,
+                            columns: vec![
+                                row.get(1)
+                                    .and_then(|value| value.clone())
+                                    .unwrap_or_default(),
+                            ],
+                            unique: false,
+                            primary: false,
+                        })
+                    })
+                    .collect();
+                Ok((indexes, Vec::new()))
+            }
+        }
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
         let max_rows = max_rows.max(1);
         match self {
@@ -1587,6 +1892,33 @@ fn collect_column(result: &QueryResult, index: usize) -> Vec<String> {
         .collect()
 }
 
+/// 数据库返回的布尔文本。不同驱动的写法不完全一致。
+fn truthy(value: Option<&str>) -> bool {
+    matches!(
+        value,
+        Some("1") | Some("t") | Some("true") | Some("TRUE") | Some("True")
+    )
+}
+
+/// 逗号分隔的列名列表。
+fn split_list(value: Option<&str>) -> Vec<String> {
+    let Some(text) = value else {
+        return Vec::new();
+    };
+    text.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|item| item.trim().trim_matches('"').trim_matches('`').to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// DuckDB 的表达式列表文本，形如 `[col_a, col_b]`。
+fn cells_to_columns(value: Option<&str>) -> Vec<String> {
+    split_list(value)
+}
+
 /// SQL 字符串字面量。
 pub fn sql_str(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -1729,6 +2061,34 @@ fn sql_literal(kind: DbKind, data_type: &str, value: Option<&str>) -> String {
         };
     }
     format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::Engine;
+
+    #[test]
+    fn sqlite_reads_indexes_and_foreign_keys() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY); \
+             CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id)); \
+             CREATE UNIQUE INDEX idx_child_pid ON child(pid);",
+        )
+        .unwrap();
+        let mut engine = Engine::Sqlite(conn);
+        let (indexes, foreign_keys) = engine.indexes("main", "child").unwrap();
+        let index = indexes
+            .iter()
+            .find(|index| index.name == "idx_child_pid")
+            .expect("应当读到唯一索引");
+        assert!(index.unique);
+        assert_eq!(index.columns, vec![String::from("pid")]);
+        let fk = foreign_keys.first().expect("应当读到外键");
+        assert_eq!(fk.columns, vec![String::from("pid")]);
+        assert_eq!(fk.ref_table, "parent");
+        assert_eq!(fk.ref_columns, vec![String::from("id")]);
+    }
 }
 
 #[cfg(test)]

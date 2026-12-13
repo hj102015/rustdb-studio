@@ -142,6 +142,8 @@ pub struct Studio {
     pub designer: Option<TableDesigner>,
     pub column_editor: Option<ColumnEditor>,
     pub rename: Option<RenameTable>,
+    /// 索引与外键对话框。
+    pub index_dialog: Option<IndexDialog>,
     /// 新建 / 重命名目录的对话框。
     pub group_edit: Option<GroupDraft>,
     pub ddl: Option<DdlView>,
@@ -276,6 +278,7 @@ impl Studio {
             designer: None,
             column_editor: None,
             rename: None,
+            index_dialog: None,
             group_edit: None,
             ddl: None,
             pending_dialog: None,
@@ -1128,6 +1131,12 @@ impl Studio {
                     conn.loading_tables.clear();
                     conn.loading_columns.clear();
                 }
+                if let Some(dialog) = self.index_dialog.as_mut() {
+                    if dialog.conn == id {
+                        dialog.loading = false;
+                        dialog.error = Some(message.clone());
+                    }
+                }
                 self.status = message;
             }
             Event::ServerInfo { fields, error } => {
@@ -1165,6 +1174,23 @@ impl Studio {
                     conn.columns
                         .insert((schema.clone(), table.clone()), columns);
                     conn.loading_columns.remove(&(schema, table));
+                }
+            }
+            Event::Indexes {
+                schema,
+                table,
+                indexes,
+                foreign_keys,
+            } => {
+                if let Some(dialog) = self.index_dialog.as_mut()
+                    && dialog.conn == id
+                    && dialog.schema == schema
+                    && dialog.table == table
+                {
+                    dialog.indexes = indexes;
+                    dialog.foreign_keys = foreign_keys;
+                    dialog.loading = false;
+                    dialog.error = None;
                 }
             }
             Event::QueryDone { request, result } => {
@@ -1229,6 +1255,15 @@ impl Studio {
                     .collect();
                 for tab in targets {
                     self.run_tab(tab);
+                }
+                if let Some(dialog) = self.index_dialog.as_ref()
+                    && dialog.conn == id
+                    && schema.as_deref() == Some(dialog.schema.as_str())
+                    && table.as_deref() == Some(dialog.table.as_str())
+                {
+                    let (dialog_schema, dialog_table) =
+                        (dialog.schema.clone(), dialog.table.clone());
+                    self.load_indexes(id, dialog_schema, dialog_table);
                 }
                 self.status = message;
                 self.ddl_busy = false;
@@ -2269,8 +2304,7 @@ impl Studio {
     }
 
     /// 打开已有表的表设计器，按当前列信息填充草稿。
-    fn open_table_designer(&mut self, conn_id: u64, schema: String, table: String) {
-        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+    fn open_table_designer(&mut self, conn_id: u64, schema: String, table: String) {        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
             conn.request_columns(&schema, &table);
         }
         let Some(columns) = self.table_columns(conn_id, &schema, &table) else {
@@ -2298,6 +2332,90 @@ impl Studio {
             error: None,
             notice,
         });
+    }
+
+    /// 请求读取表的索引与外键。
+    fn load_indexes(&mut self, conn_id: u64, schema: String, table: String) {
+        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+            return;
+        };
+        if !conn.status.is_ready() {
+            if let Some(dialog) = self.index_dialog.as_mut() {
+                dialog.loading = false;
+                dialog.error = Some(String::from("连接尚未就绪"));
+            }
+            return;
+        }
+        if let Some(dialog) = self.index_dialog.as_mut()
+            && dialog.conn == conn_id
+            && dialog.schema == schema
+            && dialog.table == table
+        {
+            dialog.loading = true;
+            dialog.error = None;
+        }
+        conn.send(Request::LoadIndexes { schema, table });
+    }
+
+    /// 按对话框里的名称与列创建索引。
+    fn create_index(&mut self) {
+        let Some(dialog) = self.index_dialog.clone() else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == dialog.conn)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let columns: Vec<String> = dialog
+            .columns
+            .split(',')
+            .map(|column| column.trim().to_string())
+            .filter(|column| !column.is_empty())
+            .collect();
+        match create_index_sql(
+            kind,
+            &dialog.schema,
+            &dialog.table,
+            dialog.name.trim(),
+            &columns,
+            dialog.unique,
+        ) {
+            Ok(sql) => {
+                if let Some(dialog) = self.index_dialog.as_mut() {
+                    dialog.error = None;
+                }
+                self.run_ddl(
+                    dialog.conn,
+                    sql,
+                    Some(dialog.schema),
+                    Some(dialog.table),
+                );
+            }
+            Err(message) => {
+                if let Some(dialog) = self.index_dialog.as_mut() {
+                    dialog.error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn drop_index(&mut self, conn_id: u64, schema: String, table: String, name: String) {
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        match drop_index_sql(kind, &schema, &table, &name) {
+            Ok(sql) => self.run_ddl(conn_id, sql, Some(schema), Some(table)),
+            Err(message) => self.status = message,
+        }
     }
 
     /// 把表设计器的改动翻译成一组 ALTER 语句，按顺序执行。
@@ -3473,6 +3591,40 @@ impl Studio {
                     }
                 }
             }
+            Action::ShowIndexes(conn, schema, table) => {
+                self.index_dialog = Some(IndexDialog {
+                    conn,
+                    schema: schema.clone(),
+                    table: table.clone(),
+                    loading: true,
+                    indexes: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    name: String::new(),
+                    columns: String::new(),
+                    unique: false,
+                    error: None,
+                });
+                self.load_indexes(conn, schema, table);
+                ui.open_dialog("indexes");
+            }
+            Action::ReloadIndexes => {
+                if let Some((conn, schema, table)) = self
+                    .index_dialog
+                    .as_ref()
+                    .map(|dialog| (dialog.conn, dialog.schema.clone(), dialog.table.clone()))
+                {
+                    self.load_indexes(conn, schema, table);
+                }
+            }
+            Action::CreateIndex => self.create_index(),
+            Action::AskDropIndex(conn, schema, table, name) => {
+                self.confirm = Some(Confirm::DropIndex {
+                    conn,
+                    schema,
+                    table,
+                    name,
+                });
+            }
         }
     }
 
@@ -3497,6 +3649,12 @@ impl Studio {
                 table,
                 column,
             } => self.drop_column(conn, schema, table, column),
+            Confirm::DropIndex {
+                conn,
+                schema,
+                table,
+                name,
+            } => self.drop_index(conn, schema, table, name),
             Confirm::DeleteRows(tab) => self.delete_rows(tab),
             Confirm::DropDatabase { conn, database } => self.drop_database(conn, database),
         }
@@ -3686,6 +3844,81 @@ pub fn create_table_sql(
         "CREATE TABLE {object} (\n    {}\n)",
         parts.join(",\n    ")
     ))
+}
+
+/// 生成创建索引的语句。
+pub fn create_index_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    name: &str,
+    columns: &[String],
+    unique: bool,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("请填写索引名称"));
+    }
+    if columns.is_empty() {
+        return Err(String::from("请填写要索引的列，多个列用逗号分隔"));
+    }
+    if columns.iter().any(|column| column.trim().is_empty()) {
+        return Err(String::from("索引列不能为空"));
+    }
+    if kind.driver() == DbDriver::ClickHouse {
+        return Err(String::from(
+            "ClickHouse 的索引需要指定类型与粒度，请在 SQL 编辑器里手动创建",
+        ));
+    }
+    let prefix = if unique {
+        "CREATE UNIQUE INDEX"
+    } else {
+        "CREATE INDEX"
+    };
+    let columns: Vec<String> = columns
+        .iter()
+        .map(|column| db::quote_ident(kind, column.trim()))
+        .collect();
+    Ok(format!(
+        "{prefix} {} ON {} ({})",
+        db::quote_ident(kind, name),
+        db::object_name(kind, schema, table),
+        columns.join(", ")
+    ))
+}
+
+/// 生成删除索引的语句。
+pub fn drop_index_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("索引名称为空"));
+    }
+    let quoted = db::quote_ident(kind, name);
+    Ok(match kind.driver() {
+        DbDriver::MySql => format!(
+            "ALTER TABLE {} DROP INDEX {quoted}",
+            db::object_name(kind, schema, table)
+        ),
+        DbDriver::SqlServer => format!(
+            "DROP INDEX {quoted} ON {}",
+            db::object_name(kind, schema, table)
+        ),
+        DbDriver::ClickHouse => format!(
+            "ALTER TABLE {} DROP INDEX {quoted}",
+            db::object_name(kind, schema, table)
+        ),
+        DbDriver::Postgres | DbDriver::DuckDb
+            if !schema.is_empty() && !(kind.is_file() && schema == "main") =>
+        {
+            format!("DROP INDEX {}.{quoted}", db::quote_ident(kind, schema))
+        }
+        _ => format!("DROP INDEX {quoted}"),
+    })
 }
 
 /// 添加一列的 ALTER 语句。
@@ -4145,6 +4378,53 @@ mod csv_tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value.as_array().map(Vec::len), Some(0));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn create_index_quotes_identifiers() {
+        use crate::model::DbKind;
+        let sql = super::create_index_sql(
+            DbKind::Postgres,
+            "public",
+            "users",
+            "idx_email",
+            &[String::from("email")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE UNIQUE INDEX \"idx_email\" ON \"public\".\"users\" (\"email\")"
+        );
+    }
+
+    #[test]
+    fn drop_index_uses_dialect() {
+        use crate::model::DbKind;
+        assert_eq!(
+            super::drop_index_sql(DbKind::MySql, "app", "users", "idx_email").unwrap(),
+            "ALTER TABLE `app`.`users` DROP INDEX `idx_email`"
+        );
+        assert_eq!(
+            super::drop_index_sql(DbKind::Sqlite, "main", "users", "idx_email").unwrap(),
+            "DROP INDEX \"idx_email\""
+        );
+    }
+
+    #[test]
+    fn clickhouse_index_create_is_rejected() {
+        use crate::model::DbKind;
+        assert!(
+            super::create_index_sql(
+                DbKind::ClickHouse,
+                "default",
+                "events",
+                "idx",
+                &[String::from("id")],
+                false,
+            )
+            .is_err()
+        );
     }
 }
 

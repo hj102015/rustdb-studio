@@ -93,6 +93,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             designer,
             column_editor,
             rename,
+            index_dialog,
             group_edit,
             ddl,
             status,
@@ -171,6 +172,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
         designer_dialog(ui, designer, connections, &mut actions);
         add_column_dialog(ui, column_editor, &mut actions);
         rename_dialog(ui, rename, &mut actions);
+        indexes_dialog(ui, index_dialog, connections, &mut actions);
         group_dialog(ui, group_edit, groups, &mut actions);
         copy_dialog(ui, copy, connections, &mut actions);
         sql_dialog(ui, sql_draft, sql_folders, &mut actions);
@@ -1647,6 +1649,20 @@ fn tab_toolbar(
                             actions.push(Action::OpenTableDesigner(conn, schema, table));
                         }
                     }
+                    if ui
+                        .button("")
+                        .icon(IconName::Key)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("索引与外键")
+                        .clicked()
+                    {
+                        if let (Some(conn), Some((schema, table))) = (tab.conn, tab.object.clone())
+                        {
+                            actions.push(Action::ShowIndexes(conn, schema, table));
+                        }
+                    }
                 }
             }
             ui.spacer();
@@ -2955,6 +2971,19 @@ fn table_inspector(
             ));
         }
         if ui
+            .button("索引")
+            .small()
+            .outline()
+            .tooltip("查看索引与外键，管理索引")
+            .clicked()
+        {
+            actions.push(Action::ShowIndexes(
+                conn_id,
+                schema.to_string(),
+                table.to_string(),
+            ));
+        }
+        if ui
             .button("清空")
             .small()
             .outline()
@@ -3423,6 +3452,12 @@ fn confirm_dialog(
         Confirm::DropColumn { table, column, .. } => (
             format!("删除列「{column}」？"),
             format!("表 {table} 的该列及其数据会被永久删除。"),
+        ),
+        Confirm::DropIndex {
+            table, name, ..
+        } => (
+            format!("删除索引「{name}」？"),
+            format!("索引会从表 {table} 上移除，不影响表中的数据。"),
         ),
         Confirm::DeleteRows(_) => (
             String::from("删除选中的行？"),
@@ -3911,6 +3946,263 @@ fn designer_dialog(
     if add_column {
         let index = designer.columns.len();
         designer.columns.push(ColumnDraft::new(index));
+    }
+}
+
+fn indexes_dialog(
+    ui: &mut Ui<'_>,
+    indexes: &mut Option<IndexDialog>,
+    connections: &[ConnState],
+    actions: &mut Vec<Action>,
+) {
+    let Some(dialog) = indexes.as_mut() else {
+        return;
+    };
+    let read_only = connections
+        .iter()
+        .find(|conn| conn.cfg.id == dialog.conn)
+        .is_some_and(|conn| conn.cfg.read_only);
+    let clickhouse = connections
+        .iter()
+        .find(|conn| conn.cfg.id == dialog.conn)
+        .is_some_and(|conn| conn.cfg.kind.driver() == DbDriver::ClickHouse);
+    let title = format!("索引与外键 · {}", dialog.table);
+    let description = format!(
+        "{} / {} · 新建或删除索引会立即执行",
+        dialog.schema, dialog.table
+    );
+    let theme = ui.theme();
+    let line = theme.border;
+    let mut remove: Option<String> = None;
+    let mut reload = false;
+
+    ui.sheet("indexes")
+        .title(title)
+        .description(description)
+        .size(760)
+        .children(|ui| {
+            ui.column().w_fill().h_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("索引").text_sm().muted();
+                    ui.badge(format!("{} 个", dialog.indexes.len()));
+                    if dialog.loading {
+                        ui.spinner().size(12);
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("刷新")
+                        .small()
+                        .outline()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        reload = true;
+                    }
+                });
+                if dialog.indexes.is_empty() {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .py(12)
+                            .items_center()
+                            .border(1, line)
+                            .rounded(8),
+                    )
+                    .children(|ui| {
+                        ui.text(if dialog.loading {
+                            "正在读取索引…"
+                        } else {
+                            "这张表没有索引"
+                        })
+                        .muted()
+                        .text_sm();
+                    });
+                } else {
+                    let columns = [
+                        TableColumn::new("名称").w_fill(),
+                        TableColumn::new("列").w(230),
+                        TableColumn::new("属性").w(110),
+                        TableColumn::new("").w(40),
+                    ];
+                    let rows = dialog.indexes.len();
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .border(1, line)
+                            .rounded(8)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.table(&columns, rows)
+                            .row_height(34.0)
+                            .show(|row, index| {
+                                let info = &dialog.indexes[index];
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(8),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(&info.name).mono().text_sm();
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(8),
+                                    )
+                                    .children(|ui| {
+                                        ui.text(info.columns.join(", ")).text_sm();
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(8)
+                                            .gap(4),
+                                    )
+                                    .children(|ui| {
+                                        if info.primary {
+                                            ui.badge("主键").primary();
+                                        } else if info.unique {
+                                            ui.badge("唯一");
+                                        } else if clickhouse {
+                                            ui.badge("跳数");
+                                        } else {
+                                            ui.text("普通").text_sm().muted();
+                                        }
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .children(|ui| {
+                                        let removable = !info.primary
+                                            && !info.name.starts_with("sqlite_autoindex");
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .small()
+                                            .icon_only()
+                                            .tooltip("删除索引")
+                                            .disabled(read_only || !removable)
+                                            .clicked()
+                                        {
+                                            remove = Some(info.name.clone());
+                                        }
+                                    });
+                                });
+                            });
+                    });
+                }
+                if !dialog.foreign_keys.is_empty() {
+                    ui.text("外键").text_sm().muted();
+                    for fk in &dialog.foreign_keys {
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .py(5)
+                                .px(8)
+                                .gap(8)
+                                .items_center()
+                                .border(1, line)
+                                .rounded(6),
+                        )
+                        .children(|ui| {
+                            ui.badge("FK").primary();
+                            ui.text(&fk.name).mono().text_sm();
+                            ui.text(format!(
+                                "{} → {}({})",
+                                fk.columns.join(", "),
+                                fk.ref_table,
+                                fk.ref_columns.join(", ")
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+                    }
+                }
+                ui.separator();
+                ui.text("新建索引").text_sm().muted();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.container(Style::row().w(190)).children(|ui| {
+                        ui.text_input(&mut dialog.name)
+                            .placeholder("索引名称")
+                            .small()
+                            .w_fill();
+                    });
+                    ui.text_input(&mut dialog.columns)
+                        .placeholder("列名，多个用逗号分隔")
+                        .small()
+                        .w_fill();
+                    ui.switch(&mut dialog.unique, "唯一");
+                    if ui
+                        .button("创建")
+                        .primary()
+                        .small()
+                        .disabled(read_only || clickhouse)
+                        .clicked()
+                    {
+                        actions.push(Action::CreateIndex);
+                    }
+                });
+                if clickhouse {
+                    ui.text("ClickHouse 的跳数索引需要指定类型与粒度，请在 SQL 编辑器里创建")
+                        .text_sm()
+                        .muted();
+                }
+                if read_only {
+                    ui.text("这是只读连接，不能新建或删除索引")
+                        .text_sm()
+                        .muted();
+                }
+                if let Some(error) = &dialog.error {
+                    ui.alert(error.clone()).danger();
+                }
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(format!(
+                        "{} 个索引 · {} 个外键",
+                        dialog.indexes.len(),
+                        dialog.foreign_keys.len()
+                    ))
+                    .text_sm()
+                    .muted();
+                    ui.spacer();
+                    if ui.button("关闭").outline().clicked() {
+                        ui.close_dialog("indexes");
+                    }
+                });
+            });
+        });
+
+    if let Some(name) = remove {
+        actions.push(Action::AskDropIndex(
+            dialog.conn,
+            dialog.schema.clone(),
+            dialog.table.clone(),
+            name,
+        ));
+    }
+    if reload {
+        actions.push(Action::ReloadIndexes);
+    }
+    if ui.dialog_dismissed("indexes") {
+        *indexes = None;
     }
 }
 

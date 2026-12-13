@@ -282,6 +282,41 @@ pub struct ResultColumn {
     pub name: String,
 }
 
+/// 表上的一个索引。
+#[derive(Clone, Debug)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+/// 表上的一个外键。
+#[derive(Clone, Debug)]
+pub struct ForeignKeyInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+}
+
+/// 索引与外键对话框。
+#[derive(Clone, Debug)]
+pub struct IndexDialog {
+    pub conn: u64,
+    pub schema: String,
+    pub table: String,
+    pub loading: bool,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+    /// 新建索引的名称。
+    pub name: String,
+    /// 新建索引的列，逗号分隔。
+    pub columns: String,
+    pub unique: bool,
+    pub error: Option<String>,
+}
+
 /// 一次查询的结果。所有值都以文本保存，NULL 记作 `None`。
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
@@ -659,6 +694,13 @@ pub enum Confirm {
         table: String,
         column: String,
     },
+    /// 删除索引。
+    DropIndex {
+        conn: u64,
+        schema: String,
+        table: String,
+        name: String,
+    },
     DeleteRows(u64),
     /// 删除数据库（库名按驱动取自连接配置或对象树里的库/schema）。
     DropDatabase {
@@ -789,6 +831,14 @@ pub enum Action {
     OpenRenameTable(u64, String, String),
     SaveRenameTable,
     ShowDdl(u64, String, String),
+    /// 打开索引与外键对话框。
+    ShowIndexes(u64, String, String),
+    /// 重新读取索引与外键。
+    ReloadIndexes,
+    /// 按对话框里的名称与列创建索引。
+    CreateIndex,
+    /// 删除索引前确认。
+    AskDropIndex(u64, String, String, String),
     /// 从 CSV / JSON 文件导入数据到当前表。
     ImportTab(u64),
     /// 按指定格式导出当前结果。
