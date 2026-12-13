@@ -4018,8 +4018,15 @@ fn designer_dialog(
         })
         .collect();
     let issue_count = issues.iter().filter(|issue| issue.is_some()).count();
+    let primary_count = designer
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .count();
+    let invalid = issue_count > 0
+        || designer.columns.is_empty()
+        || designer.name.trim().is_empty();
     let mut remove: Option<usize> = None;
-    let mut choose_pk: Option<usize> = None;
     let mut add_column = false;
 
     ui.sheet("table-designer")
@@ -4042,6 +4049,11 @@ fn designer_dialog(
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("列").text_sm().muted();
                     ui.badge(format!("{} 列", designer.columns.len()));
+                    if primary_count > 1 {
+                        ui.badge(format!("联合主键 · {primary_count} 列")).primary();
+                    } else if primary_count == 1 {
+                        ui.badge("主键 · 1 列").primary();
+                    }
                     if issue_count > 0 {
                         ui.badge(format!("{issue_count} 处待修正")).danger();
                     }
@@ -4207,7 +4219,8 @@ fn designer_dialog(
                                             if changed
                                                 && designer.columns[index].primary_key
                                             {
-                                                choose_pk = Some(index);
+                                                // 主键可以多选组成联合主键，同时保证非空。
+                                                designer.columns[index].not_null = true;
                                             }
                                         } else if designer.columns[index].primary_key {
                                             ui.badge("PK").primary();
@@ -4225,10 +4238,17 @@ fn designer_dialog(
                                             .justify_center(),
                                     )
                                     .children(|ui| {
+                                        let primary_key = designer.columns[index].primary_key;
                                         ui.checkbox(
                                             &mut designer.columns[index].not_null,
                                             "",
-                                        );
+                                        )
+                                        .disabled(primary_key)
+                                        .tooltip(if primary_key {
+                                            "主键列必须非空"
+                                        } else {
+                                            "是否允许 NULL"
+                                        });
                                     });
                                 });
                                 row.cell(|ui| {
@@ -4272,29 +4292,35 @@ fn designer_dialog(
                             });
                     });
                 }
-                if is_new {
-                    if let Some(kind) = kind {
-                        if let Ok(sql) = crate::app::create_table_sql(
-                            kind,
-                            &designer.schema,
-                            &designer.name,
-                            &designer.columns,
-                        ) {
-                            ui.collapsible("预览建表 SQL").children(|ui| {
-                                ui.container(
-                                    Style::column()
-                                        .w_fill()
-                                        .p(10)
-                                        .gap(4)
-                                        .bg(theme.muted)
-                                        .rounded(6),
-                                )
-                                .children(|ui| {
-                                    ui.text(sql).mono().text_sm().selectable();
-                                });
-                            });
-                        }
-                    }
+                ui.text(if is_new {
+                    "可勾选多个主键列组成联合主键，主键列会自动设为 NOT NULL"
+                } else {
+                    "已有表的主键仅展示，不在这里修改；新建表支持多列联合主键"
+                })
+                .text_sm()
+                .muted();
+                if is_new
+                    && let Some(kind) = kind
+                    && let Ok(sql) = crate::app::create_table_sql(
+                        kind,
+                        &designer.schema,
+                        &designer.name,
+                        &designer.columns,
+                    )
+                {
+                    ui.collapsible("预览建表 SQL").children(|ui| {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .p(10)
+                                .gap(4)
+                                .bg(theme.muted)
+                                .rounded(6),
+                        )
+                        .children(|ui| {
+                            ui.text(sql).mono().text_sm().selectable();
+                        });
+                    });
                 }
                 if let Some(error) = &designer.error {
                     ui.alert(error.clone()).danger();
@@ -4316,10 +4342,15 @@ fn designer_dialog(
                         ui.close_dialog("table-designer");
                     }
                     if editing.is_some() {
-                        if ui.button("保存结构").primary().clicked() {
+                        if ui.button("保存结构").primary().disabled(invalid).clicked() {
                             actions.push(Action::SaveTableDesigner);
                         }
-                    } else if ui.button("创建表").primary().clicked() {
+                    } else if ui
+                        .button("创建表")
+                        .primary()
+                        .disabled(invalid)
+                        .clicked()
+                    {
                         actions.push(Action::SaveNewTable);
                     }
                 });
@@ -4329,14 +4360,6 @@ fn designer_dialog(
     if let Some(index) = remove {
         if index < designer.columns.len() {
             designer.columns.remove(index);
-        }
-    }
-    if let Some(index) = choose_pk {
-        // 主键只能有一列，勾选时清掉其他列。
-        for (other, column) in designer.columns.iter_mut().enumerate() {
-            if other != index {
-                column.primary_key = false;
-            }
         }
     }
     if add_column {

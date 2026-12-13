@@ -2693,6 +2693,19 @@ impl Studio {
             }
             return;
         }
+        if self
+            .table_columns(editor.conn, &editor.schema, &editor.table)
+            .is_some_and(|columns| {
+                columns
+                    .iter()
+                    .any(|column| column.name.eq_ignore_ascii_case(&name))
+            })
+        {
+            if let Some(editor) = &mut self.column_editor {
+                editor.error = Some(format!("列「{name}」已存在"));
+            }
+            return;
+        }
         let mut sql = format!(
             "ALTER TABLE {} ADD COLUMN {} {}",
             db::object_name(kind, &editor.schema, &editor.table),
@@ -4283,11 +4296,16 @@ pub fn create_table_sql(
     if columns.is_empty() {
         return Err(String::from("至少要有一列"));
     }
-    let mut parts = Vec::with_capacity(columns.len());
+    let mut parts = Vec::with_capacity(columns.len() + 1);
+    let mut seen = std::collections::HashSet::new();
+    let primary_count = columns.iter().filter(|column| column.primary_key).count();
     for column in columns {
         let column_name = column.name.trim();
         if column_name.is_empty() {
             return Err(String::from("列名不能为空"));
+        }
+        if !seen.insert(column_name.to_lowercase()) {
+            return Err(format!("列名「{column_name}」重复"));
         }
         if column.data_type.trim().is_empty() {
             return Err(format!("列「{column_name}」缺少类型"));
@@ -4297,16 +4315,27 @@ pub fn create_table_sql(
             db::quote_ident(kind, column_name),
             dialect_type(kind, column.data_type.trim())
         );
-        if column.primary_key {
+        // 单列主键保留行内写法；多列主键在末尾生成表级约束。
+        if column.primary_key && primary_count == 1 {
             part.push_str(" PRIMARY KEY");
         }
-        if column.not_null && !column.primary_key {
+        // 主键必须非空，SQLite 的复合主键也不会自动补上这一限制。
+        if column.not_null || column.primary_key {
             part.push_str(" NOT NULL");
         }
         if !column.default.trim().is_empty() {
             part.push_str(&format!(" DEFAULT {}", column.default.trim()));
         }
         parts.push(part);
+    }
+    if primary_count > 1 {
+        let primary_columns = columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| db::quote_ident(kind, column.name.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("PRIMARY KEY ({primary_columns})"));
     }
     let object = db::object_name(kind, schema, name);
     Ok(format!(
@@ -4745,6 +4774,91 @@ fn json_cell_text(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => None,
         serde_json::Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod designer_tests {
+    use super::create_table_sql;
+    use crate::model::{ColumnDraft, DbKind};
+
+    fn column(name: &str, primary_key: bool, not_null: bool) -> ColumnDraft {
+        ColumnDraft {
+            name: name.to_string(),
+            data_type: String::from("BIGINT"),
+            custom_type: false,
+            primary_key,
+            not_null,
+            default: String::new(),
+            original_name: None,
+        }
+    }
+
+    #[test]
+    fn composite_primary_key_uses_one_table_constraint() {
+        let sql = create_table_sql(
+            DbKind::Postgres,
+            "public",
+            "memberships",
+            &[
+                column("tenant_id", true, false),
+                column("user_id", true, false),
+                column("role", false, true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE TABLE \"public\".\"memberships\" (\n    \"tenant_id\" BIGINT NOT NULL,\n    \"user_id\" BIGINT NOT NULL,\n    \"role\" BIGINT NOT NULL,\n    PRIMARY KEY (\"tenant_id\", \"user_id\")\n)"
+        );
+        assert_eq!(sql.matches("PRIMARY KEY").count(), 1);
+    }
+
+    #[test]
+    fn single_primary_key_stays_inline() {
+        let sql = create_table_sql(
+            DbKind::Sqlite,
+            "main",
+            "notes",
+            &[column("id", true, false), column("folder_id", false, false)],
+        )
+        .unwrap();
+        assert!(sql.contains("\"id\" BIGINT PRIMARY KEY NOT NULL"));
+        assert_eq!(sql.matches("PRIMARY KEY").count(), 1);
+    }
+
+    #[test]
+    fn duplicate_column_names_are_rejected() {
+        let error = create_table_sql(
+            DbKind::Sqlite,
+            "main",
+            "bad_table",
+            &[column("id", true, false), column("ID", false, false)],
+        )
+        .unwrap_err();
+        assert!(error.contains("重复"));
+    }
+
+    #[test]
+    fn sqlite_composite_primary_key_is_enforced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = create_table_sql(
+            DbKind::Sqlite,
+            "main",
+            "memberships",
+            &[
+                column("tenant_id", true, false),
+                column("user_id", true, false),
+            ],
+        )
+        .unwrap();
+        conn.execute_batch(&sql).unwrap();
+        conn.execute("INSERT INTO memberships VALUES (1, 1)", [])
+            .unwrap();
+        assert!(conn.execute("INSERT INTO memberships VALUES (1, 1)", []).is_err());
+        conn.execute("INSERT INTO memberships VALUES (1, 2)", [])
+            .unwrap();
+        assert!(conn.execute("INSERT INTO memberships VALUES (1, NULL)", []).is_err());
     }
 }
 
