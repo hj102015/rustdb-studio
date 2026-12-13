@@ -1018,8 +1018,8 @@ impl Engine {
             Engine::Postgres(_) => {
                 let sql = format!(
                     "SELECT i.relname, ix.indisunique, ix.indisprimary, \
-                        (SELECT string_agg(pg_get_indexdef(ix.indexrelid, k + 1, true), ', ' ORDER BY k) \
-                           FROM generate_subscripts(ix.indkey, 1) AS k) AS columns \
+                        (SELECT string_agg(pg_get_indexdef(ix.indexrelid, n, true), ', ' ORDER BY n) \
+                           FROM generate_series(1, ix.indnkeyatts) AS n) AS columns \
                      FROM pg_class t \
                      JOIN pg_namespace ns ON ns.oid = t.relnamespace \
                      JOIN pg_index ix ON t.oid = ix.indrelid \
