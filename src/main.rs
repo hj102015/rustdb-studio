@@ -7,6 +7,10 @@ mod storage;
 mod ui;
 
 fn main() -> Result<(), cpui::Error> {
+    // 依赖树里同时启用了 ring 与 aws-lc-rs，先固定默认加密后端，
+    // 否则 MySQL / SQL Server 的 TLS 在运行时无法自动选择 provider。
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut options = cpui::Options::new("RustDB Studio")
         .size(1280, 800)
         .min_size(900, 560)
