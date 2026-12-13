@@ -132,6 +132,30 @@ fn default_true() -> bool {
     true
 }
 
+/// 连接使用的 SSL 模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SslMode {
+    /// 不加密，沿用明文协议。
+    #[default]
+    Disable,
+    /// 服务端支持时加密，不支持则退回明文。
+    Prefer,
+    /// 必须加密，握手失败就报错。
+    Require,
+}
+
+impl SslMode {
+    pub const ALL: [SslMode; 3] = [SslMode::Disable, SslMode::Prefer, SslMode::Require];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SslMode::Disable => "关闭",
+            SslMode::Prefer => "优先",
+            SslMode::Require => "必须",
+        }
+    }
+}
+
 /// 一条连接的全部信息。SQLite 使用 `database` 保存文件路径。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectionConfig {
@@ -159,6 +183,18 @@ pub struct ConnectionConfig {
     /// 单条语句的超时秒数，0 表示不限；超时后自动取消。
     #[serde(default)]
     pub timeout_secs: u32,
+    /// SSL 模式，文件型数据库忽略。
+    #[serde(default)]
+    pub ssl_mode: SslMode,
+    /// 建立连接的超时秒数，0 表示使用驱动默认值。
+    #[serde(default)]
+    pub connect_timeout_secs: u32,
+    /// MySQL / PostgreSQL 的 Unix Socket 路径。
+    #[serde(default)]
+    pub socket: String,
+    /// 密码保存在系统密钥环里，而不是明文写进配置文件。
+    #[serde(default)]
+    pub keyring: bool,
 }
 
 fn default_host() -> String {
@@ -180,6 +216,10 @@ impl ConnectionConfig {
             group: None,
             read_only: false,
             timeout_secs: 0,
+            ssl_mode: SslMode::Disable,
+            connect_timeout_secs: 0,
+            socket: String::new(),
+            keyring: false,
         }
     }
 

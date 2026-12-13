@@ -481,7 +481,10 @@ impl Studio {
         conn.clear_metadata();
         conn.status = ConnStatus::Connecting;
         conn.info.clear();
-        let cfg = conn.cfg.clone();
+        let mut cfg = conn.cfg.clone();
+        load_keyring_password(&mut cfg);
+        conn.cfg.password = cfg.password.clone();
+        conn.cfg.keyring = cfg.keyring;
         let name = cfg.name.clone();
         conn.worker = Some(Worker::spawn(cfg, waker));
         self.expanded.insert(NodeKey::Connection(id));
@@ -511,6 +514,13 @@ impl Studio {
     }
 
     fn remove_connection(&mut self, id: u64) {
+        if self
+            .connections
+            .iter()
+            .any(|c| c.cfg.id == id && c.cfg.keyring)
+        {
+            storage::keyring_delete(id);
+        }
         self.disconnect(id);
         self.connections.retain(|c| c.cfg.id != id);
         self.tabs.retain(|t| t.conn != Some(id));
@@ -729,6 +739,8 @@ impl Studio {
         let mut cfg = source;
         cfg.id = self.alloc_conn();
         cfg.name = format!("{} 副本", cfg.name);
+        // 副本使用新的连接 id，密钥环里没有对应条目，退回明文保存。
+        cfg.keyring = false;
         let name = cfg.name.clone();
         let group = cfg.group;
         self.connections.push(ConnState::new(cfg));
@@ -889,9 +901,13 @@ impl Studio {
             .map(|c| {
                 let mut cfg = c.cfg.clone();
                 cfg.group = cfg.group.and_then(|group| mapping.get(&group).copied());
-                if !draft.include_password {
+                if draft.include_password {
+                    load_keyring_password(&mut cfg);
+                } else {
                     cfg.password.clear();
                 }
+                // 导出文件不带密钥环标记，导入后按普通的保存密码处理。
+                cfg.keyring = false;
                 cfg
             })
             .collect();
@@ -991,6 +1007,8 @@ impl Studio {
         for cfg in bundle.connections.drain(..) {
             let mut cfg = cfg;
             cfg.id = self.alloc_conn();
+            // 新 id 在密钥环里没有条目，导入后按明文保存密码。
+            cfg.keyring = false;
             let base = if cfg.name.trim().is_empty() {
                 String::from("导入的连接")
             } else {
@@ -3180,8 +3198,10 @@ impl Studio {
                 let Some(conn) = self.connections.iter().find(|c| c.cfg.id == id) else {
                     return;
                 };
+                let mut draft = conn.cfg.clone();
+                load_keyring_password(&mut draft);
                 self.dialog.editing = Some(id);
-                self.dialog.draft = conn.cfg.clone();
+                self.dialog.draft = draft;
                 self.dialog.error = None;
                 self.dialog.test_result = None;
                 self.dialog.testing = false;
@@ -3192,6 +3212,7 @@ impl Studio {
                     return;
                 }
                 let mut cfg = self.dialog.draft.clone();
+                load_keyring_password(&mut cfg);
                 if cfg.name.trim().is_empty() {
                     cfg.name = String::from("测试连接");
                 }
@@ -3684,6 +3705,29 @@ impl Studio {
                 draft.port = draft.kind.default_port();
             }
         }
+        let previous_keyring = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == draft.id)
+            .is_some_and(|c| c.cfg.keyring);
+        let mut keyring_fallback = false;
+        if !draft.save_password {
+            draft.keyring = false;
+            if previous_keyring {
+                storage::keyring_delete(draft.id);
+            }
+        } else if draft.keyring {
+            if !draft.password.is_empty() {
+                if !storage::keyring_store(draft.id, &draft.password) {
+                    draft.keyring = false;
+                    keyring_fallback = true;
+                }
+            } else if !previous_keyring {
+                draft.keyring = false;
+            }
+        } else if previous_keyring {
+            storage::keyring_delete(draft.id);
+        }
         let id = draft.id;
         if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
             let was_connected = conn.worker.is_some();
@@ -3703,7 +3747,11 @@ impl Studio {
         self.persist();
         ui.close_dialog("connection");
         self.dialog.error = None;
-        self.status = String::from("连接已保存");
+        self.status = if keyring_fallback {
+            String::from("连接已保存，但系统密钥环不可用，密码改为明文保存")
+        } else {
+            String::from("连接已保存")
+        };
         if connect {
             self.connect(id, ui.waker());
         }
@@ -3713,6 +3761,16 @@ impl Studio {
 impl App for Studio {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui::render(self, ui);
+    }
+}
+
+/// 连接配置里只存了密钥环标记时，从系统密钥环补齐密码。
+fn load_keyring_password(cfg: &mut ConnectionConfig) {
+    if cfg.save_password && cfg.keyring && cfg.password.is_empty() {
+        match storage::keyring_load(cfg.id) {
+            Some(password) => cfg.password = password,
+            None => cfg.keyring = false,
+        }
     }
 }
 

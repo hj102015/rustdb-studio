@@ -3355,11 +3355,49 @@ fn connection_dialog(
                             .placeholder(db_placeholder)
                             .w_fill();
                     });
+                    ui.field("SSL")
+                        .description("优先：服务端支持就加密；必须：握手失败即报错")
+                        .children(|ui| {
+                            let options: Vec<(SslMode, &str)> = SslMode::ALL
+                                .iter()
+                                .map(|mode| (*mode, mode.label()))
+                                .collect();
+                            ui.select(&mut dialog.draft.ssl_mode, &options).w_fill();
+                        });
+                    let socket_supported = matches!(
+                        dialog.draft.kind,
+                        DbKind::MySql
+                            | DbKind::MariaDb
+                            | DbKind::TiDb
+                            | DbKind::OceanBase
+                            | DbKind::Postgres
+                            | DbKind::Kingbase
+                            | DbKind::OpenGauss
+                            | DbKind::GaussDb
+                    );
+                    if socket_supported {
+                        ui.field("Unix Socket")
+                            .description("可选，填写后优先走本地 socket")
+                            .children(|ui| {
+                                ui.text_input(&mut dialog.draft.socket)
+                                    .placeholder("/var/run/mysqld/mysqld.sock")
+                                    .w_fill();
+                            });
+                    }
                 }
             });
             ui.row().w_fill().gap(10).items_center().children(|ui| {
                 ui.switch(&mut dialog.draft.save_password, "保存密码到本地");
+                if dialog.draft.save_password {
+                    ui.switch(&mut dialog.draft.keyring, "存入系统密钥环");
+                    ui.text("密钥环不可用时自动退回明文保存")
+                        .text_sm()
+                        .muted();
+                }
             });
+            if !dialog.draft.save_password {
+                dialog.draft.keyring = false;
+            }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.switch(&mut dialog.draft.read_only, "只读连接");
                 ui.text("开启后只能执行查询，不能改数据或表结构")
@@ -3376,6 +3414,18 @@ fn connection_dialog(
                     .text_sm()
                     .muted();
             });
+            if !dialog.draft.kind.is_file() {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("连接超时").text_sm().muted();
+                    ui.container(Style::row().w(96)).children(|ui| {
+                        ui.number_input(&mut dialog.draft.connect_timeout_secs, 0..=600)
+                            .w_fill();
+                    });
+                    ui.text("秒，0 表示使用驱动默认值")
+                        .text_sm()
+                        .muted();
+                });
+            }
             if dialog.testing {
                 ui.alert("正在测试连接…").warning();
             }

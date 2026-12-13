@@ -98,7 +98,7 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     let path = config_path();
     let mut settings = settings.clone();
     for connection in &mut settings.connections {
-        if !connection.save_password {
+        if !connection.save_password || connection.keyring {
             connection.password.clear();
         }
     }
@@ -110,4 +110,37 @@ pub fn save(settings: &Settings) -> Result<(), String> {
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- 系统密钥环
+
+const KEYRING_SERVICE: &str = "rustdb-studio";
+
+fn keyring_user(id: u64) -> String {
+    format!("connection-{id}")
+}
+
+/// 把密码写进系统密钥环，返回是否成功。不可用时由调用方退回明文保存。
+pub fn keyring_store(id: u64, password: &str) -> bool {
+    if password.is_empty() {
+        return false;
+    }
+    keyring::Entry::new(KEYRING_SERVICE, &keyring_user(id))
+        .and_then(|entry| entry.set_password(password))
+        .is_ok()
+}
+
+/// 从系统密钥环读取密码。
+pub fn keyring_load(id: u64) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, &keyring_user(id))
+        .ok()
+        .and_then(|entry| entry.get_password().ok())
+        .filter(|password| !password.is_empty())
+}
+
+/// 删除连接对应的密钥环条目。
+pub fn keyring_delete(id: u64) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &keyring_user(id)) {
+        let _ = entry.delete_credential();
+    }
 }

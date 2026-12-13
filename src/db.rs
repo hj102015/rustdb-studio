@@ -5,13 +5,13 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpui::Waker;
 
 use crate::model::{
     ColumnInfo, ConnectionConfig, DbDriver, DbKind, ForeignKeyInfo, IndexInfo, QueryResult,
-    ResultColumn, TableEntry,
+    ResultColumn, SslMode, TableEntry,
 };
 
 /// 后台线程收到的请求。
@@ -431,8 +431,13 @@ impl Engine {
             }
             DbDriver::Postgres => {
                 let mut config = postgres::Config::new();
+                let host = if cfg.socket.trim().is_empty() {
+                    cfg.host.as_str()
+                } else {
+                    cfg.socket.trim()
+                };
                 config
-                    .host(&cfg.host)
+                    .host(host)
                     .port(cfg.port)
                     .user(&cfg.user)
                     .application_name("rustdb-studio");
@@ -445,24 +450,43 @@ impl Engine {
                 if cfg.read_only {
                     config.options("-c default_transaction_read_only=on");
                 }
-                config
-                    .connect(postgres::NoTls)
-                    .map(Engine::Postgres)
-                    .map_err(|e| e.to_string())
+                if cfg.connect_timeout_secs > 0 {
+                    config.connect_timeout(Duration::from_secs(
+                        cfg.connect_timeout_secs as u64,
+                    ));
+                }
+                match cfg.ssl_mode {
+                    SslMode::Disable => config
+                        .connect(postgres::NoTls)
+                        .map(Engine::Postgres)
+                        .map_err(|e| e.to_string()),
+                    mode => {
+                        config.ssl_mode(match mode {
+                            SslMode::Prefer => postgres::config::SslMode::Prefer,
+                            _ => postgres::config::SslMode::Require,
+                        });
+                        let tls = pg_tls_connector()?;
+                        config
+                            .connect(tls)
+                            .map(Engine::Postgres)
+                            .map_err(|e| e.to_string())
+                    }
+                }
             }
             DbDriver::MySql => {
-                let opts = mysql::OptsBuilder::new()
-                    .ip_or_hostname(Some(cfg.host.clone()))
-                    .tcp_port(cfg.port)
-                    .user(Some(cfg.user.clone()))
-                    .pass(Some(cfg.password.clone()))
-                    .prefer_socket(false);
-                let opts = if cfg.database.is_empty() {
-                    opts
-                } else {
-                    opts.db_name(Some(cfg.database.clone()))
+                let mut conn = match mysql_conn(cfg, cfg.ssl_mode != SslMode::Disable) {
+                    Ok(conn) => conn,
+                    Err(error)
+                        if cfg.ssl_mode == SslMode::Prefer
+                            && matches!(
+                                error,
+                                mysql::Error::DriverError(mysql::DriverError::TlsNotSupported)
+                            ) =>
+                    {
+                        mysql_conn(cfg, false).map_err(|error| error.to_string())?
+                    }
+                    Err(error) => return Err(error.to_string()),
                 };
-                let mut conn = mysql::Conn::new(opts).map_err(|e| e.to_string())?;
                 if cfg.read_only {
                     use mysql::prelude::Queryable;
                     let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY");
@@ -1245,13 +1269,26 @@ impl SqlServerEngine {
             &cfg.user,
             &cfg.password,
         ));
+        config.encryption(match cfg.ssl_mode {
+            SslMode::Disable => tiberius::EncryptionLevel::NotSupported,
+            SslMode::Prefer => tiberius::EncryptionLevel::On,
+            SslMode::Require => tiberius::EncryptionLevel::Required,
+        });
+        // SQL Server 常用自签名证书，这里只保证链路加密，不做证书校验。
         config.trust_cert();
         let addr = format!("{}:{}", cfg.host, cfg.port);
+        let timeout = cfg.connect_timeout_secs;
         let client = runtime.block_on(async move {
             use tokio_util::compat::TokioAsyncWriteCompatExt;
-            let tcp = tokio::net::TcpStream::connect(&addr)
-                .await
-                .map_err(|e| e.to_string())?;
+            let attempt = tokio::net::TcpStream::connect(&addr);
+            let tcp = if timeout > 0 {
+                tokio::time::timeout(Duration::from_secs(timeout as u64), attempt)
+                    .await
+                    .map_err(|_| format!("连接超时（{timeout} 秒）"))?
+                    .map_err(|e| e.to_string())?
+            } else {
+                attempt.await.map_err(|e| e.to_string())?
+            };
             tcp.set_nodelay(true).map_err(|e| e.to_string())?;
             tiberius::Client::connect(config, tcp.compat_write())
                 .await
@@ -1397,15 +1434,25 @@ fn first_keyword(sql: &str) -> String {
 
 impl ClickHouseEngine {
     fn connect(cfg: &ConnectionConfig) -> Result<ClickHouseEngine, String> {
+        let scheme = if cfg.ssl_mode == SslMode::Disable {
+            "http"
+        } else {
+            "https"
+        };
+        let connect_timeout = if cfg.connect_timeout_secs == 0 {
+            10
+        } else {
+            cfg.connect_timeout_secs
+        };
         let engine = ClickHouseEngine {
-            url: format!("http://{}:{}/", cfg.host, cfg.port),
+            url: format!("{scheme}://{}:{}/", cfg.host, cfg.port),
             user: cfg.user.clone(),
             password: cfg.password.clone(),
             database: cfg.database.clone(),
             readonly: cfg.read_only,
             agent: ureq::AgentBuilder::new()
-                .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout_read(std::time::Duration::from_secs(120))
+                .timeout_connect(Duration::from_secs(connect_timeout as u64))
+                .timeout_read(Duration::from_secs(120))
                 .build(),
         };
         let mut engine = engine;
@@ -1711,6 +1758,61 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// 生成 MySQL 的连接参数，`ssl` 为真时要求 TLS。
+fn mysql_conn(cfg: &ConnectionConfig, ssl: bool) -> Result<mysql::Conn, mysql::Error> {
+    let mut opts = mysql::OptsBuilder::new()
+        .user(Some(cfg.user.clone()))
+        .pass(Some(cfg.password.clone()))
+        .prefer_socket(false);
+    if cfg.socket.trim().is_empty() {
+        opts = opts
+            .ip_or_hostname(Some(cfg.host.clone()))
+            .tcp_port(cfg.port);
+    } else {
+        opts = opts
+            .socket(Some(cfg.socket.trim().to_string()))
+            .prefer_socket(true);
+    }
+    if cfg.connect_timeout_secs > 0 {
+        opts = opts.tcp_connect_timeout(Some(Duration::from_secs(
+            cfg.connect_timeout_secs as u64,
+        )));
+    }
+    if !cfg.database.is_empty() {
+        opts = opts.db_name(Some(cfg.database.clone()));
+    }
+    if ssl {
+        opts = opts.ssl_opts(mysql::SslOpts::default());
+    }
+    mysql::Conn::new(opts)
+}
+
+/// PostgreSQL 的 TLS 连接器，信任系统根证书。
+#[allow(deprecated)]
+fn pg_tls_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    let native = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        let reason = native
+            .errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| String::from("未找到系统根证书"));
+        return Err(format!("无法启用 SSL：{reason}"));
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| error.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
 }
 
 fn sqlite_query(
