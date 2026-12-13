@@ -135,8 +135,10 @@ fn default_true() -> bool {
 /// 连接使用的 SSL 模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SslMode {
-    /// 不加密，沿用明文协议。
+    /// 沿用各驱动的默认行为。
     #[default]
+    Default,
+    /// 不加密，沿用明文协议。
     Disable,
     /// 服务端支持时加密，不支持则退回明文。
     Prefer,
@@ -145,10 +147,16 @@ pub enum SslMode {
 }
 
 impl SslMode {
-    pub const ALL: [SslMode; 3] = [SslMode::Disable, SslMode::Prefer, SslMode::Require];
+    pub const ALL: [SslMode; 4] = [
+        SslMode::Default,
+        SslMode::Disable,
+        SslMode::Prefer,
+        SslMode::Require,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            SslMode::Default => "默认",
             SslMode::Disable => "关闭",
             SslMode::Prefer => "优先",
             SslMode::Require => "必须",
@@ -216,7 +224,7 @@ impl ConnectionConfig {
             group: None,
             read_only: false,
             timeout_secs: 0,
-            ssl_mode: SslMode::Disable,
+            ssl_mode: SslMode::Default,
             connect_timeout_secs: 0,
             socket: String::new(),
             keyring: false,

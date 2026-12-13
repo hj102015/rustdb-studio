@@ -456,7 +456,7 @@ impl Engine {
                     ));
                 }
                 match cfg.ssl_mode {
-                    SslMode::Disable => config
+                    SslMode::Default | SslMode::Disable => config
                         .connect(postgres::NoTls)
                         .map(Engine::Postgres)
                         .map_err(|e| e.to_string()),
@@ -474,7 +474,10 @@ impl Engine {
                 }
             }
             DbDriver::MySql => {
-                let mut conn = match mysql_conn(cfg, cfg.ssl_mode != SslMode::Disable) {
+                let mut conn = match mysql_conn(
+                    cfg,
+                    matches!(cfg.ssl_mode, SslMode::Prefer | SslMode::Require),
+                ) {
                     Ok(conn) => conn,
                     Err(error)
                         if cfg.ssl_mode == SslMode::Prefer
@@ -1270,9 +1273,9 @@ impl SqlServerEngine {
             &cfg.password,
         ));
         config.encryption(match cfg.ssl_mode {
+            SslMode::Default | SslMode::Require => tiberius::EncryptionLevel::Required,
             SslMode::Disable => tiberius::EncryptionLevel::NotSupported,
             SslMode::Prefer => tiberius::EncryptionLevel::On,
-            SslMode::Require => tiberius::EncryptionLevel::Required,
         });
         // SQL Server 常用自签名证书，这里只保证链路加密，不做证书校验。
         config.trust_cert();
@@ -1434,10 +1437,10 @@ fn first_keyword(sql: &str) -> String {
 
 impl ClickHouseEngine {
     fn connect(cfg: &ConnectionConfig) -> Result<ClickHouseEngine, String> {
-        let scheme = if cfg.ssl_mode == SslMode::Disable {
-            "http"
-        } else {
+        let scheme = if matches!(cfg.ssl_mode, SslMode::Prefer | SslMode::Require) {
             "https"
+        } else {
+            "http"
         };
         let connect_timeout = if cfg.connect_timeout_secs == 0 {
             10

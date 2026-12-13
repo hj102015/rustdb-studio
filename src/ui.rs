@@ -3356,7 +3356,7 @@ fn connection_dialog(
                             .w_fill();
                     });
                     ui.field("SSL")
-                        .description("优先：服务端支持就加密；必须：握手失败即报错")
+                        .description("默认沿用驱动行为；优先：支持就加密；必须：握手失败即报错")
                         .children(|ui| {
                             let options: Vec<(SslMode, &str)> = SslMode::ALL
                                 .iter()
