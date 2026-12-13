@@ -13,6 +13,7 @@ use crate::model::*;
 
 pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
     app.poll_events();
+    app.enforce_timeouts();
     app.ensure_selection_metadata();
 
     if let Some(key) = app.pending_dialog.take() {
@@ -1524,6 +1525,24 @@ fn tab_toolbar(
                         .clicked()
                     {
                         actions.push(Action::RunTab(id));
+                    }
+                    if tab.running {
+                        let can_cancel = tab
+                            .conn
+                            .and_then(|conn| connections.iter().find(|c| c.cfg.id == conn))
+                            .and_then(|conn| conn.worker.as_ref())
+                            .is_some_and(|worker| worker.can_cancel());
+                        if can_cancel
+                            && ui
+                                .button(if tab.cancelling { "停止中…" } else { "停止" })
+                                .small()
+                                .outline()
+                                .disabled(tab.cancelling)
+                                .tooltip("中断这条正在执行的语句")
+                                .clicked()
+                        {
+                            actions.push(Action::CancelTab(id));
+                        }
                     }
                     ui.text("上限").muted().text_sm();
                     ui.container(Style::row().w(92)).children(|ui| {
@@ -3315,6 +3334,16 @@ fn connection_dialog(
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.switch(&mut dialog.draft.read_only, "只读连接");
                 ui.text("开启后只能执行查询，不能改数据或表结构")
+                    .text_sm()
+                    .muted();
+            });
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text("查询超时").text_sm().muted();
+                ui.container(Style::row().w(96)).children(|ui| {
+                    ui.number_input(&mut dialog.draft.timeout_secs, 0..=3600)
+                        .w_fill();
+                });
+                ui.text("秒，0 表示不限；超时后自动中断")
                     .text_sm()
                     .muted();
             });

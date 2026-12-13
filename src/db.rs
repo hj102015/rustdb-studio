@@ -4,6 +4,7 @@
 //! 结果准备好后由 `Waker` 唤醒界面重绘。
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cpui::Waker;
@@ -127,16 +128,68 @@ pub enum Event {
     },
 }
 
+/// 正在执行的语句的取消入口。不同数据库支持程度不同。
+pub enum CancelHandle {
+    Sqlite(Arc<rusqlite::InterruptHandle>),
+    DuckDb(Arc<duckdb::InterruptHandle>),
+    Postgres(postgres::CancelToken),
+    /// 驱动没有提供取消能力（MySQL / SQL Server / ClickHouse）。
+    None,
+}
+
+impl CancelHandle {
+    pub fn supported(&self) -> bool {
+        !matches!(self, CancelHandle::None)
+    }
+
+    pub fn cancel(&self) {
+        match self {
+            CancelHandle::Sqlite(handle) => handle.interrupt(),
+            CancelHandle::DuckDb(handle) => handle.interrupt(),
+            CancelHandle::Postgres(token) => {
+                let _ = token.cancel_query(postgres::NoTls);
+            }
+            CancelHandle::None => {}
+        }
+    }
+}
+
 /// 一条连接的后台工作线程。
 pub struct Worker {
     pub tx: Sender<Request>,
     pub rx: Receiver<Event>,
+    cancel: Arc<Mutex<CancelHandle>>,
+}
+
+impl Worker {
+    /// 请求中断当前语句；返回是否有可用的取消通道。
+    pub fn cancel(&self) -> bool {
+        match self.cancel.lock() {
+            Ok(handle) => {
+                if !handle.supported() {
+                    return false;
+                }
+                handle.cancel();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.cancel
+            .lock()
+            .map(|handle| handle.supported())
+            .unwrap_or(false)
+    }
 }
 
 impl Worker {
     pub fn spawn(cfg: ConnectionConfig, waker: Waker) -> Worker {
         let (tx, requests) = channel();
         let (events, rx) = channel();
+        let cancel = Arc::new(Mutex::new(CancelHandle::None));
+        let shared = Arc::clone(&cancel);
         std::thread::spawn(move || {
             let mut engine = match Engine::connect(&cfg) {
                 Ok(engine) => engine,
@@ -149,6 +202,9 @@ impl Worker {
                     return;
                 }
             };
+            if let Ok(mut handle) = shared.lock() {
+                *handle = engine.cancel_handle();
+            }
             let info = engine.info().unwrap_or_default();
             let _ = events.send(Event::Connected { info });
             waker.wake();
@@ -286,7 +342,7 @@ impl Worker {
                 }
             }
         });
-        Worker { tx, rx }
+        Worker { tx, rx, cancel }
     }
 }
 
@@ -402,6 +458,20 @@ impl Engine {
             Engine::MySql(_) => DbDriver::MySql,
             Engine::SqlServer(_) => DbDriver::SqlServer,
             Engine::ClickHouse(_) => DbDriver::ClickHouse,
+        }
+    }
+
+    /// 拿到当前连接的中断入口，供界面线程取消长查询。
+    fn cancel_handle(&self) -> CancelHandle {
+        match self {
+            Engine::Sqlite(conn) => {
+                CancelHandle::Sqlite(Arc::new(conn.get_interrupt_handle()))
+            }
+            Engine::DuckDb(conn) => CancelHandle::DuckDb(conn.interrupt_handle()),
+            Engine::Postgres(client) => CancelHandle::Postgres(client.cancel_token()),
+            Engine::MySql(_) | Engine::SqlServer(_) | Engine::ClickHouse(_) => {
+                CancelHandle::None
+            }
         }
     }
 
@@ -1659,4 +1729,40 @@ fn sql_literal(kind: DbKind, data_type: &str, value: Option<&str>) -> String {
         };
     }
     format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::CancelHandle;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn sqlite_interrupt_stops_query() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let cancel = CancelHandle::Sqlite(Arc::new(conn.get_interrupt_handle()));
+        assert!(cancel.supported());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = conn.query_row(
+                "WITH RECURSIVE c(x) AS (
+                    SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500000000
+                 ) SELECT count(*) FROM c",
+                [],
+                |row| row.get::<_, i64>(0),
+            );
+            let _ = tx.send(outcome.is_err());
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "中断后查询应当返回错误"
+        );
+    }
+
+    #[test]
+    fn unsupported_engine_reports_false() {
+        assert!(!CancelHandle::None.supported());
+    }
 }

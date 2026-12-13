@@ -156,6 +156,9 @@ pub struct ConnectionConfig {
     /// 只读连接：只允许查询，禁止任何写操作。
     #[serde(default)]
     pub read_only: bool,
+    /// 单条语句的超时秒数，0 表示不限；超时后自动取消。
+    #[serde(default)]
+    pub timeout_secs: u32,
 }
 
 fn default_host() -> String {
@@ -176,6 +179,7 @@ impl ConnectionConfig {
             save_password: true,
             group: None,
             read_only: false,
+            timeout_secs: 0,
         }
     }
 
@@ -318,6 +322,12 @@ pub struct Tab {
     pub result: Option<QueryResult>,
     pub error: Option<String>,
     pub running: bool,
+    /// 已请求停止，等待后台线程返回。
+    pub cancelling: bool,
+    /// 取消的原因，用于结果提示；普通取消与超时文案不同。
+    pub cancel_reason: Option<String>,
+    /// 本次执行的开始时间，用于判断超时。
+    pub started: Option<std::time::Instant>,
     pub request: Option<u64>,
     pub last_sql: String,
     pub sort: Option<Sort>,
@@ -348,6 +358,9 @@ impl Tab {
             result: None,
             error: None,
             running: false,
+            cancelling: false,
+            cancel_reason: None,
+            started: None,
             request: None,
             last_sql: String::new(),
             sort: None,
@@ -373,6 +386,9 @@ impl Tab {
             result: None,
             error: None,
             running: false,
+            cancelling: false,
+            cancel_reason: None,
+            started: None,
             request: None,
             last_sql: String::new(),
             sort: None,
@@ -725,6 +741,8 @@ pub enum Action {
     RunTab(u64),
     /// 只执行编辑器里选中的 SQL。
     RunSql(u64, String),
+    /// 中断标签页正在执行的语句。
+    CancelTab(u64),
     RefreshTab(u64),
     ExportTab(u64),
     GenerateSelect(u64, String, String),

@@ -1095,17 +1095,30 @@ impl Studio {
                 message,
             } => {
                 let mut history = None;
+                let mut cancelled = false;
+                let mut reason = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.request == Some(request)) {
                     tab.running = false;
                     tab.request = None;
                     tab.mutation = false;
-                    tab.error = Some(message.clone());
+                    cancelled = tab.cancelling;
+                    tab.cancelling = false;
+                    tab.started = None;
+                    reason = tab.cancel_reason.take();
+                    tab.error = Some(match &reason {
+                        Some(reason) => reason.clone(),
+                        None => message.clone(),
+                    });
                     history = Some((tab.conn, tab.last_sql.clone()));
                 }
                 if let Some((conn, sql)) = history {
                     self.record_history(conn, sql, 0, false);
                 }
-                self.status = message;
+                self.status = match reason {
+                    Some(reason) => reason,
+                    None if cancelled => String::from("已取消执行"),
+                    None => message,
+                };
             }
             Event::Notice { message } => {
                 self.ddl_queue.clear();
@@ -1168,6 +1181,9 @@ impl Studio {
                 let tab_id = self.tabs[index].id;
                 self.tabs[index].result = Some(result);
                 self.tabs[index].running = false;
+                self.tabs[index].cancelling = false;
+                self.tabs[index].cancel_reason = None;
+                self.tabs[index].started = None;
                 self.tabs[index].request = None;
                 self.tabs[index].error = None;
                 if !mutation {
@@ -1422,6 +1438,9 @@ impl Studio {
         let request = self.alloc_request();
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.running = true;
+            tab.cancelling = false;
+            tab.cancel_reason = None;
+            tab.started = Some(std::time::Instant::now());
             tab.request = Some(request);
             tab.error = None;
             tab.last_sql = sql.clone();
@@ -1437,6 +1456,72 @@ impl Studio {
             }
         }
         self.status = String::from("正在执行…");
+    }
+
+    /// 语句执行超过连接配置的超时时间时自动取消。
+    pub fn enforce_timeouts(&mut self) {
+        let mut expired: Vec<(u64, u32, String)> = Vec::new();
+        for tab in &self.tabs {
+            if !tab.running || tab.cancelling {
+                continue;
+            }
+            let (Some(started), Some(conn_id)) = (tab.started, tab.conn) else {
+                continue;
+            };
+            let Some(conn) = self.connections.iter().find(|c| c.cfg.id == conn_id) else {
+                continue;
+            };
+            let limit = conn.cfg.timeout_secs;
+            if limit == 0 || started.elapsed().as_secs() < limit as u64 {
+                continue;
+            }
+            expired.push((tab.id, limit, conn.cfg.name.clone()));
+        }
+        for (tab_id, limit, name) in expired {
+            self.cancel_tab(tab_id);
+            let mut cancelled = false;
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                && tab.cancelling
+            {
+                tab.cancel_reason = Some(format!("查询超过 {limit} 秒，已自动取消"));
+                cancelled = true;
+            }
+            self.status = if cancelled {
+                format!("「{name}」的查询超过 {limit} 秒，已自动取消")
+            } else {
+                // 驱动不支持取消时不再每帧重复提示。
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.started = None;
+                }
+                format!("「{name}」的查询已超过 {limit} 秒，该数据库不支持自动取消")
+            };
+        }
+    }
+
+    /// 中断标签页正在执行的语句。驱动不支持时给出提示。
+    fn cancel_tab(&mut self, tab_id: u64) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if !tab.running || tab.cancelling {
+            return;
+        }
+        let Some(conn_id) = tab.conn else {
+            return;
+        };
+        let cancelled = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .and_then(|conn| conn.worker.as_ref())
+            .is_some_and(|worker| worker.cancel());
+        if cancelled {
+            tab.cancelling = true;
+            tab.cancel_reason = Some(String::from("已取消执行"));
+            self.status = String::from("正在取消…");
+        } else {
+            self.status = String::from("该数据库不支持取消正在执行的语句");
+        }
     }
 
     fn open_table(&mut self, conn_id: u64, schema: String, table: String) {
@@ -2080,6 +2165,9 @@ impl Studio {
         let request = self.alloc_request();
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.running = true;
+            tab.cancelling = false;
+            tab.cancel_reason = None;
+            tab.started = Some(std::time::Instant::now());
             tab.request = Some(request);
             tab.mutation = true;
             tab.error = None;
@@ -3038,6 +3126,7 @@ impl Studio {
             Action::CloseAllTabs => self.close_all_tabs(),
             Action::RunTab(id) => self.run_tab(id),
             Action::RunSql(id, sql) => self.run_tab_selection(id, sql),
+            Action::CancelTab(id) => self.cancel_tab(id),
             Action::RefreshTab(id) => {
                 self.run_tab(id);
             }
