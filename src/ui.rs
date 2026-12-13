@@ -1,6 +1,6 @@
 //! 界面布局与组件。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use cpui::{
@@ -191,7 +191,14 @@ fn shortcuts(ui: &mut Ui<'_>, app: &Studio, actions: &mut Vec<Action>) {
     let active = app.active_tab;
     if command_enter(ui) {
         if let Some(id) = active {
-            actions.push(Action::RunTab(id));
+            // 查询标签页由编辑器自己处理 Ctrl+Enter（支持只跑选中），这里只管表数据页。
+            if app
+                .tabs
+                .iter()
+                .any(|tab| tab.id == id && tab.kind == TabKind::Table)
+            {
+                actions.push(Action::RunTab(id));
+            }
         }
     }
     if ui.shortcut_pressed(Shortcut::command('t')) {
@@ -1462,7 +1469,7 @@ fn tab_body(
                     let conn = tab
                         .conn
                         .and_then(|id| connections.iter_mut().find(|c| c.cfg.id == id));
-                    editor(ui, tab, conn, completion, completion_kick)
+                    editor(ui, tab, conn, completion, completion_kick, actions)
                 })
                 .second(|ui| results(ui, tab, kind, row_edit, actions));
         }
@@ -1726,6 +1733,7 @@ fn editor(
     mut conn: Option<&mut ConnState>,
     completion: &mut Option<Completion>,
     kick: &mut bool,
+    actions: &mut Vec<Action>,
 ) {
     let id = tab.id;
     let t = ui.theme();
@@ -1800,6 +1808,27 @@ fn editor(
     }
 
     let selection = ui.text_selection(&input).filter(|_| input.focused());
+
+    // Ctrl+Enter：有选区时只执行选中的那段，没有选区执行整段。
+    if run_shortcut && !accepted {
+        let picked = ui
+            .text_selection(&input)
+            .filter(|sel| sel.caret != sel.anchor)
+            .map(|sel| {
+                let (start, end) = if sel.caret < sel.anchor {
+                    (sel.caret, sel.anchor)
+                } else {
+                    (sel.anchor, sel.caret)
+                };
+                let (start, end) = (start.min(tab.sql.len()), end.min(tab.sql.len()));
+                tab.sql[start..end].to_string()
+            })
+            .filter(|sql| !sql.trim().is_empty());
+        match picked {
+            Some(sql) => actions.push(Action::RunSql(id, sql)),
+            None => actions.push(Action::RunTab(id)),
+        }
+    }
 
     match selection {
         Some(selection) if !accepted => {
@@ -2132,6 +2161,7 @@ fn results(
     let id = tab.id;
     let t = ui.theme();
     let editing = row_edit.as_ref().is_some_and(|edit| edit.tab == id);
+    let matches = result_matches(tab);
     ui.column().w_fill().h_fill().children(|ui| {
         ui.row()
             .w_fill()
@@ -2141,19 +2171,41 @@ fn results(
             .items_center()
             .bg(t.background.mix(t.foreground, 0.02))
             .children(|ui| {
-                ui.text("结果").text_sm().muted();
-                if let Some(result) = &tab.result {
-                    ui.text(format_args!("{} 行", result.rows.len()))
-                        .text_sm()
-                        .muted();
-                    if let Some(affected) = result.affected_rows {
-                        ui.badge(format_args!("影响 {affected} 行"));
+                match &tab.result {
+                    Some(result) => {
+                        ui.text(format!("结果 · {} 行", result.rows.len()))
+                            .text_sm()
+                            .muted();
+                        if let Some(affected) = result.affected_rows {
+                            ui.badge(format_args!("影响 {affected} 行"));
+                        }
+                        if result.truncated {
+                            ui.badge("已截断").warning();
+                        }
+                        if let Some(notice) = &result.notice {
+                            ui.text(notice.clone()).text_sm().muted();
+                        }
                     }
-                    if result.truncated {
-                        ui.badge("已截断").warning();
+                    None => {
+                        ui.text("结果").text_sm().muted();
                     }
-                    if let Some(notice) = &result.notice {
-                        ui.text(notice.clone()).text_sm().muted();
+                }
+                if tab.kind == TabKind::Query
+                    && tab
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| !result.columns.is_empty())
+                {
+                    ui.icon(IconName::Search);
+                    ui.container(Style::row().w(160)).children(|ui| {
+                        ui.text_input(&mut tab.find)
+                            .placeholder("在结果中查找")
+                            .small()
+                            .clearable()
+                            .w_fill();
+                    });
+                    if let Some(matches) = &matches {
+                        ui.badge(format!("{} 行匹配", matches.len())).primary();
                     }
                 }
                 if editing {
@@ -2164,15 +2216,9 @@ fn results(
                     if ui.button("取消").small().outline().clicked() {
                         actions.push(Action::CancelRowEdit);
                     }
-                } else if tab.kind == TabKind::Table {
-                    ui.text("双击行内编辑").text_sm().muted();
-                    ui.kbd("Ctrl+S");
-                    ui.text("保存").text_sm().muted();
                 }
                 ui.spacer();
-                if tab.kind == TabKind::Query {
-                    ui.text("点击表头排序").text_sm().muted();
-                } else {
+                if tab.kind == TabKind::Table {
                     ui.icon(IconName::Filter);
                     ui.container(Style::row().w(250)).children(|ui| {
                         if ui
@@ -2204,7 +2250,7 @@ fn results(
         let has_result = tab.result.is_some();
         let affected = tab.result.as_ref().and_then(|result| result.affected_rows);
         if has_grid {
-            grid(ui, tab, kind, row_edit, actions);
+            grid(ui, tab, kind, row_edit, actions, matches.as_deref());
         } else if has_result {
             if let Some(affected) = affected {
                 ui.container(Style::column().w_fill().h_fill().center())
@@ -2232,6 +2278,7 @@ fn grid(
     _kind: DbKind,
     row_edit: &mut Option<RowEdit>,
     actions: &mut Vec<Action>,
+    matches: Option<&[usize]>,
 ) {
     let id = tab.id;
     let is_table = tab.kind == TabKind::Table;
@@ -2242,6 +2289,21 @@ fn grid(
     let mut cell_commit: Option<(usize, usize)> = None;
     let mut sort: Option<Sort> = tab.sort;
     let mut selected = tab.selected_rows.clone();
+    // 查找只影响显示：表格里的行号是可见位置，操作时再映射回真实行号。
+    let row_of = |display: usize| matches.and_then(|list| list.get(display).copied()).unwrap_or(display);
+    let display_of = |rows: &BTreeSet<usize>| -> BTreeSet<usize> {
+        match matches {
+            Some(list) => {
+                let positions: std::collections::HashMap<usize, usize> =
+                    list.iter().enumerate().map(|(place, &row)| (row, place)).collect();
+                rows.iter()
+                    .filter_map(|row| positions.get(row).copied())
+                    .collect()
+            }
+            None => rows.clone(),
+        }
+    };
+    selected = display_of(&selected);
     let sort_changed;
     let numeric;
     let activated;
@@ -2284,7 +2346,7 @@ fn grid(
                     }),
             );
         }
-        let rows = result.rows.len();
+        let rows = matches.map_or(result.rows.len(), |list| list.len());
         let row_height = if editing.is_some() { 32.0 } else { 24.0 };
         let theme = ui.theme();
         let line = theme.border.mix(theme.background, 0.35);
@@ -2295,19 +2357,20 @@ fn grid(
             .sort(&mut sort)
             .selection(&mut selected)
             .show(|row, index| {
+                let original = row_of(index);
                 row.cell(|ui| {
                     grid_cell(ui, line, Align::End, |ui| {
                         ui.text(index + 1).muted().text_sm();
                     });
                 });
-                if let Some(values) = result.rows.get(index) {
-                    if editing == Some(index) {
+                if let Some(values) = result.rows.get(original) {
+                    if editing == Some(original) {
                         if let Some(edit) = row_edit.as_mut() {
                             for column in 0..result.columns.len() {
                                 row.cell(|ui| {
                                     grid_cell(ui, line, Align::Start, |ui| {
                                         if inline_cell(ui, edit, column) {
-                                            cell_commit = Some((index, column));
+                                            cell_commit = Some((original, column));
                                         }
                                     });
                                 });
@@ -2348,7 +2411,11 @@ fn grid(
             selected.insert(row);
         }
     }
-    tab.selected_rows = selected;
+    tab.selected_rows = if matches.is_some() {
+        selected.iter().filter_map(|&place| matches.and_then(|list| list.get(place).copied())).collect()
+    } else {
+        selected
+    };
     if let Some((row, column)) = cell_commit {
         actions.push(Action::CommitCell {
             tab: id,
@@ -2358,12 +2425,46 @@ fn grid(
     }
     if let Some(row) = activated {
         if is_table {
-            actions.push(Action::BeginRowEdit(id, row));
+            actions.push(Action::BeginRowEdit(id, row_of(row)));
         }
     }
     let first_selected = tab.selected_rows.iter().next().copied();
     let selected_rows = tab.selected_rows.clone();
+    let total_rows = tab.result.as_ref().map_or(0, |result| result.rows.len());
     ui.context_menu(&response).children(|ui| {
+        if ui
+            .menu_item("复制该行")
+            .icon(IconName::Copy)
+            .disabled(first_selected.is_none())
+            .clicked()
+        {
+            if let (Some(row), Some(result)) = (first_selected, tab.result.as_ref()) {
+                actions.push(Action::CopyText(rows_tsv(result, &[row], false)));
+            }
+        }
+        if ui
+            .menu_item(format_args!("复制选中 {} 行（含表头）", selected_rows.len()))
+            .icon(IconName::Copy)
+            .disabled(selected_rows.is_empty())
+            .clicked()
+        {
+            if let Some(result) = tab.result.as_ref() {
+                let rows: Vec<usize> = selected_rows.iter().copied().collect();
+                actions.push(Action::CopyText(rows_tsv(result, &rows, true)));
+            }
+        }
+        if ui
+            .menu_item(format_args!("复制全部 {total_rows} 行（含表头）"))
+            .icon(IconName::Copy)
+            .disabled(total_rows == 0)
+            .clicked()
+        {
+            if let Some(result) = tab.result.as_ref() {
+                let rows: Vec<usize> = (0..total_rows).collect();
+                actions.push(Action::CopyText(rows_tsv(result, &rows, true)));
+            }
+        }
+        ui.menu_separator();
         if ui
             .menu_item("行内编辑该行")
             .icon(IconName::Edit)
@@ -2442,6 +2543,59 @@ fn grid(
             }
         }
     }
+}
+
+/// 结果里命中查找关键字的行号；关键字为空时返回 `None`。
+fn result_matches(tab: &Tab) -> Option<Vec<usize>> {
+    let needle = tab.find.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let result = tab.result.as_ref()?;
+    Some(
+        result
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.iter().any(|value| {
+                    value
+                        .as_deref()
+                        .is_some_and(|text| text.to_lowercase().contains(&needle))
+                })
+            })
+            .map(|(index, _)| index)
+            .collect(),
+    )
+}
+
+/// 把若干行拼成 TSV，NULL 写成空字符串，便于直接粘进表格软件。
+fn rows_tsv(result: &QueryResult, rows: &[usize], header: bool) -> String {
+    let mut out = String::new();
+    if header {
+        let names: Vec<&str> = result
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        out.push_str(&names.join("\t"));
+        out.push('\n');
+    }
+    for row in rows {
+        let Some(values) = result.rows.get(*row) else {
+            continue;
+        };
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                out.push('\t');
+            }
+            if let Some(text) = value {
+                out.push_str(&text.replace(['\t', '\n'], " "));
+            }
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// 单元格内容，并在右侧和底部画出 1px 网格线。

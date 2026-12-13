@@ -326,6 +326,8 @@ pub struct Tab {
     pub limit: usize,
     /// 表数据标签页的 WHERE 条件。
     pub filter: String,
+    /// 结果内的查找关键字，只影响显示，不改数据库。
+    pub find: String,
     /// 满足筛选条件的总行数，未知时为 `None`。
     pub total: Option<usize>,
     /// 表格中选中的行。
@@ -353,6 +355,7 @@ impl Tab {
             page_size: 100,
             limit: 1000,
             filter: String::new(),
+            find: String::new(),
             total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,
@@ -377,6 +380,7 @@ impl Tab {
             page_size: 100,
             limit: 1000,
             filter: String::new(),
+            find: String::new(),
             total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,
@@ -719,6 +723,8 @@ pub enum Action {
     CloseTabsAfter(u64),
     CloseAllTabs,
     RunTab(u64),
+    /// 只执行编辑器里选中的 SQL。
+    RunSql(u64, String),
     RefreshTab(u64),
     ExportTab(u64),
     GenerateSelect(u64, String, String),

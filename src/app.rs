@@ -1324,6 +1324,15 @@ impl Studio {
     // ---------------------------------------------------------------- 查询
 
     fn run_tab(&mut self, tab_id: u64) {
+        self.run_tab_with(tab_id, None);
+    }
+
+    /// 只执行编辑器里选中的那段 SQL。
+    fn run_tab_selection(&mut self, tab_id: u64, sql: String) {
+        self.run_tab_with(tab_id, Some(sql));
+    }
+
+    fn run_tab_with(&mut self, tab_id: u64, selected: Option<String>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
@@ -1350,8 +1359,12 @@ impl Studio {
             return;
         }
         let kind = conn.cfg.kind;
+        let selection = selected
+            .map(|sql| sql.trim().to_string())
+            .filter(|sql| !sql.is_empty());
         if conn.cfg.read_only && tab.kind == TabKind::Query {
-            if !is_query_sql(tab.sql.trim()) {
+            let sql = selection.as_deref().unwrap_or(tab.sql.trim());
+            if !is_query_sql(sql) {
                 let message = String::from("该连接是只读连接，只能执行查询语句");
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.error = Some(message.clone());
@@ -1362,7 +1375,10 @@ impl Studio {
         }
         let (sql, max_rows) = match tab.kind {
             TabKind::Query => {
-                let sql = tab.sql.trim().to_string();
+                let sql = match selection {
+                    Some(sql) => sql,
+                    None => tab.sql.trim().to_string(),
+                };
                 if sql.is_empty() {
                     self.status = String::from("请输入 SQL");
                     return;
@@ -3004,6 +3020,7 @@ impl Studio {
             Action::CloseTabsAfter(id) => self.close_tabs_after(id),
             Action::CloseAllTabs => self.close_all_tabs(),
             Action::RunTab(id) => self.run_tab(id),
+            Action::RunSql(id, sql) => self.run_tab_selection(id, sql),
             Action::RefreshTab(id) => {
                 self.run_tab(id);
             }
