@@ -154,6 +154,9 @@ pub struct Studio {
     pub status: String,
     pub history: Vec<HistoryEntry>,
     pub history_open: bool,
+    /// 历史记录与 SQL 库的搜索关键字。
+    pub history_filter: String,
+    pub sql_filter: String,
     pub export_target: Option<(u64, ExportFormat)>,
     /// 导出时只包含这些行；为空表示整张结果集。
     pub export_rows: Option<Vec<usize>>,
@@ -290,6 +293,8 @@ impl Studio {
             status: String::from("就绪"),
             history: settings.session.history,
             history_open: false,
+            history_filter: String::new(),
+            sql_filter: String::new(),
             export_target: None,
             export_rows: None,
             import_target: None,

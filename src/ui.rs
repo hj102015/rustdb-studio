@@ -101,6 +101,8 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             status,
             history,
             history_open,
+            history_filter,
+            sql_filter,
             appearance,
             copy,
             transfers,
@@ -144,6 +146,8 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                         sql_library_open,
                         history,
                         history_open,
+                        history_filter,
+                        sql_filter,
                         sidebar_tab,
                         &mut actions,
                     )
@@ -494,6 +498,8 @@ fn sidebar(
     sql_library_open: &mut bool,
     history: &[HistoryEntry],
     history_open: &mut bool,
+    history_filter: &mut String,
+    sql_filter: &mut String,
     sidebar_tab: &mut SidebarTab,
     actions: &mut Vec<Action>,
 ) {
@@ -628,11 +634,17 @@ fn sidebar(
                         ui.collapsible(format_args!("SQL 库 ({})", sql_snippets.len()))
                             .open(sql_library_open)
                             .children(|ui| {
-                                sql_library_block(ui, sql_folders, sql_snippets, actions)
+                                sql_library_block(
+                                    ui,
+                                    sql_folders,
+                                    sql_snippets,
+                                    sql_filter,
+                                    actions,
+                                )
                             });
                         ui.collapsible(format_args!("SQL 历史 ({})", history.len()))
                             .open(history_open)
-                            .children(|ui| history_block(ui, history, actions));
+                            .children(|ui| history_block(ui, history, history_filter, actions));
                     });
                 }
             }
@@ -1109,7 +1121,12 @@ fn table_node(
     });
 }
 
-fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], actions: &mut Vec<Action>) {
+fn history_block(
+    ui: &mut Ui<'_>,
+    history: &[HistoryEntry],
+    filter: &mut String,
+    actions: &mut Vec<Action>,
+) {
     if history.is_empty() {
         ui.container(Style::default().w_fill().px(10).pb(8))
             .children(|ui| {
@@ -1117,12 +1134,16 @@ fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], actions: &mut Vec<Ac
             });
         return;
     }
-    ui.row().w_fill().px(10).pb(4).justify_end().children(|ui| {
+    ui.row().w_fill().px(10).pb(6).gap(4).items_center().children(|ui| {
+        ui.text_input(filter)
+            .placeholder("搜索历史 SQL…")
+            .small()
+            .w_fill();
         if ui
-            .button("清空")
+            .button("")
+            .icon(IconName::Trash)
             .ghost()
             .small()
-            .icon(IconName::Trash)
             .icon_only()
             .tooltip("清空历史")
             .clicked()
@@ -1130,8 +1151,25 @@ fn history_block(ui: &mut Ui<'_>, history: &[HistoryEntry], actions: &mut Vec<Ac
             actions.push(Action::ClearHistory);
         }
     });
+    let needle = filter.trim().to_lowercase();
+    let visible: Vec<(usize, &HistoryEntry)> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            needle.is_empty()
+                || entry.sql.to_lowercase().contains(&needle)
+                || entry.conn_name.to_lowercase().contains(&needle)
+        })
+        .collect();
+    if visible.is_empty() {
+        ui.container(Style::default().w_fill().px(10).pb(8))
+            .children(|ui| {
+                ui.text("没有匹配的历史记录").muted().text_sm();
+            });
+        return;
+    }
     ui.scroll().w_fill().max_h(260).children(|ui| {
-        for (index, entry) in history.iter().enumerate() {
+        for (index, entry) in visible {
             let first = entry.sql.lines().next().unwrap_or("").trim();
             let label = format!(
                 "{} {}",
@@ -1163,6 +1201,7 @@ fn sql_library_block(
     ui: &mut Ui<'_>,
     folders: &[SqlFolder],
     snippets: &[SqlSnippet],
+    filter: &mut String,
     actions: &mut Vec<Action>,
 ) {
     ui.row().w_fill().px(10).pb(4).gap(4).children(|ui| {
@@ -1196,17 +1235,51 @@ fn sql_library_block(
             });
         return;
     }
+    ui.container(Style::row().w_fill().px(10).pb(6))
+        .children(|ui| {
+            ui.text_input(filter)
+                .placeholder("搜索 SQL 片段…")
+                .small()
+                .w_fill();
+        });
+    let needle = filter.trim().to_lowercase();
+    let hit = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
+    let loose: Vec<&SqlSnippet> = snippets
+        .iter()
+        .filter(|item| item.folder.is_none() && (hit(&item.name) || hit(&item.sql)))
+        .collect();
+    let groups: Vec<(&SqlFolder, Vec<&SqlSnippet>)> = folders
+        .iter()
+        .filter_map(|folder| {
+            let folder_hit = hit(&folder.name);
+            let items: Vec<&SqlSnippet> = snippets
+                .iter()
+                .filter(|item| {
+                    item.folder == Some(folder.id)
+                        && (folder_hit || hit(&item.name) || hit(&item.sql))
+                })
+                .collect();
+            (!items.is_empty() || folder_hit).then_some((folder, items))
+        })
+        .collect();
+    if loose.is_empty() && groups.is_empty() {
+        ui.container(Style::default().w_fill().px(10).pb(8))
+            .children(|ui| {
+                ui.text("没有匹配的 SQL 片段").muted().text_sm();
+            });
+        return;
+    }
     ui.scroll().w_fill().max_h(220).children(|ui| {
-        for snippet in snippets.iter().filter(|item| item.folder.is_none()) {
+        for snippet in loose {
             snippet_row(ui, snippet, actions);
         }
-        for folder in folders {
+        for (folder, items) in groups {
             ui.container(Style::default().w_fill().px(10).pt(4)).children(|ui| {
                 ui.text(format_args!("{} /", folder.name))
                     .muted()
                     .text_sm();
             });
-            for snippet in snippets.iter().filter(|item| item.folder == Some(folder.id)) {
+            for snippet in items {
                 snippet_row(ui, snippet, actions);
             }
         }
