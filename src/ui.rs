@@ -1559,6 +1559,18 @@ fn tab_toolbar(
                     {
                         actions.push(Action::FormatSql(id));
                     }
+                    if ui
+                        .button("")
+                        .icon(IconName::ListTree)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("查看执行计划（EXPLAIN）")
+                        .disabled(tab.running)
+                        .clicked()
+                    {
+                        actions.push(Action::ExplainTab(id));
+                    }
                     ui.text("上限").muted().text_sm();
                     ui.container(Style::row().w(92)).children(|ui| {
                         ui.select(

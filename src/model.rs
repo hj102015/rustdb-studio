@@ -846,6 +846,8 @@ pub enum Action {
     CancelTab(u64),
     /// 格式化查询标签页里的 SQL。
     FormatSql(u64),
+    /// 生成并执行执行计划。
+    ExplainTab(u64),
     /// 查看结果集某一行的完整内容。
     ShowRowDetail(u64, usize),
     RefreshTab(u64),

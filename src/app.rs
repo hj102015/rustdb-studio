@@ -1404,6 +1404,47 @@ impl Studio {
         self.run_tab_with(tab_id, Some(sql));
     }
 
+    /// 新开一个标签页，执行当前 SQL 的执行计划。
+    fn explain_tab(&mut self, tab_id: u64) {
+        let Some((sql, conn_id, kind, title)) = self.tabs.iter().find(|tab| tab.id == tab_id).and_then(
+            |tab| {
+                let conn_id = tab.conn?;
+                let kind = self
+                    .connections
+                    .iter()
+                    .find(|conn| conn.cfg.id == conn_id)?
+                    .cfg
+                    .kind;
+                Some((
+                    tab.sql.trim().trim_end_matches(';').trim().to_string(),
+                    conn_id,
+                    kind,
+                    tab.title.clone(),
+                ))
+            },
+        ) else {
+            return;
+        };
+        if sql.is_empty() {
+            self.status = String::from("请输入要分析的 SQL");
+            return;
+        }
+        let explain = match kind.driver() {
+            DbDriver::Sqlite => format!("EXPLAIN QUERY PLAN {sql}"),
+            DbDriver::SqlServer => {
+                format!("SET SHOWPLAN_ALL ON;\n{sql};\nSET SHOWPLAN_ALL OFF;")
+            }
+            _ => format!("EXPLAIN {sql}"),
+        };
+        let id = self.alloc_tab();
+        let mut tab = Tab::new_query(id, format!("执行计划 · {title}"), Some(conn_id));
+        tab.sql = explain;
+        self.tabs.push(tab);
+        self.active_tab = Some(id);
+        self.run_tab(id);
+        self.status = String::from("正在生成执行计划…");
+    }
+
     fn run_tab_with(&mut self, tab_id: u64, selected: Option<String>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
@@ -3279,6 +3320,7 @@ impl Studio {
                     }
                 }
             }
+            Action::ExplainTab(id) => self.explain_tab(id),
             Action::ShowRowDetail(tab_id, row) => {
                 let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
                     return;
