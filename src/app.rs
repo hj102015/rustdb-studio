@@ -2137,49 +2137,15 @@ impl Studio {
             .iter()
             .find(|c| c.cfg.id == designer.conn)
             .map(|c| c.cfg.kind)?;
-        let name = designer.name.trim().to_string();
-        if name.is_empty() {
-            if let Some(designer) = &mut self.designer {
-                designer.error = Some(String::from("请填写表名"));
-            }
-            return None;
-        }
-        let mut parts = Vec::new();
-        for column in &designer.columns {
-            let column_name = column.name.trim();
-            if column_name.is_empty() {
+        match create_table_sql(kind, &designer.schema, &designer.name, &designer.columns) {
+            Ok(sql) => Some(sql),
+            Err(message) => {
                 if let Some(designer) = &mut self.designer {
-                    designer.error = Some(String::from("列名不能为空"));
+                    designer.error = Some(message);
                 }
-                return None;
+                None
             }
-            let mut part = format!(
-                "{} {}",
-                db::quote_ident(kind, column_name),
-                dialect_type(kind, &column.data_type)
-            );
-            if column.primary_key {
-                part.push_str(" PRIMARY KEY");
-            }
-            if column.not_null && !column.primary_key {
-                part.push_str(" NOT NULL");
-            }
-            if !column.default.trim().is_empty() {
-                part.push_str(&format!(" DEFAULT {}", column.default.trim()));
-            }
-            parts.push(part);
         }
-        if parts.is_empty() {
-            if let Some(designer) = &mut self.designer {
-                designer.error = Some(String::from("至少要有一列"));
-            }
-            return None;
-        }
-        let object = db::object_name(kind, &designer.schema, &name);
-        Some(format!(
-            "CREATE TABLE {object} (\n    {}\n)",
-            parts.join(",\n    ")
-        ))
     }
 
     fn save_new_table(&mut self) {
@@ -3551,6 +3517,52 @@ fn where_clause(kind: DbKind, identity: &[(String, String, Option<String>)]) -> 
         })
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+/// 生成建表语句。执行与界面预览共用同一套逻辑。
+pub fn create_table_sql(
+    kind: DbKind,
+    schema: &str,
+    name: &str,
+    columns: &[ColumnDraft],
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("请填写表名"));
+    }
+    if columns.is_empty() {
+        return Err(String::from("至少要有一列"));
+    }
+    let mut parts = Vec::with_capacity(columns.len());
+    for column in columns {
+        let column_name = column.name.trim();
+        if column_name.is_empty() {
+            return Err(String::from("列名不能为空"));
+        }
+        if column.data_type.trim().is_empty() {
+            return Err(format!("列「{column_name}」缺少类型"));
+        }
+        let mut part = format!(
+            "{} {}",
+            db::quote_ident(kind, column_name),
+            dialect_type(kind, column.data_type.trim())
+        );
+        if column.primary_key {
+            part.push_str(" PRIMARY KEY");
+        }
+        if column.not_null && !column.primary_key {
+            part.push_str(" NOT NULL");
+        }
+        if !column.default.trim().is_empty() {
+            part.push_str(&format!(" DEFAULT {}", column.default.trim()));
+        }
+        parts.push(part);
+    }
+    let object = db::object_name(kind, schema, name);
+    Ok(format!(
+        "CREATE TABLE {object} (\n    {}\n)",
+        parts.join(",\n    ")
+    ))
 }
 
 /// 添加一列的 ALTER 语句。

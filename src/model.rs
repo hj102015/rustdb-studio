@@ -496,6 +496,8 @@ pub struct CopyDialog {
 pub struct ColumnDraft {
     pub name: String,
     pub data_type: String,
+    /// 类型不在常用列表里时为真，界面改用文本框直接填写。
+    pub custom_type: bool,
     pub primary_key: bool,
     pub not_null: bool,
     pub default: String,
@@ -506,8 +508,13 @@ pub struct ColumnDraft {
 impl ColumnDraft {
     pub fn new(index: usize) -> ColumnDraft {
         ColumnDraft {
-            name: format!("column_{}", index + 1),
+            name: if index == 0 {
+                String::from("id")
+            } else {
+                format!("column_{}", index + 1)
+            },
             data_type: String::from("INTEGER"),
+            custom_type: false,
             primary_key: index == 0,
             not_null: false,
             default: String::new(),
@@ -516,9 +523,13 @@ impl ColumnDraft {
     }
 
     pub fn from_column(column: &ColumnInfo) -> ColumnDraft {
+        let known = COLUMN_TYPES
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(column.data_type.trim()));
         ColumnDraft {
             name: column.name.clone(),
             data_type: column.data_type.clone(),
+            custom_type: !known,
             primary_key: column.primary_key,
             not_null: !column.nullable,
             default: column.default.clone().unwrap_or_default(),

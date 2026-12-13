@@ -167,7 +167,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
         connection_dialog(ui, dialog, groups, &mut actions);
         confirm_dialog(ui, connections, confirm, &mut actions);
         row_editor_dialog(ui, row_editor, &mut actions);
-        designer_dialog(ui, designer, &mut actions);
+        designer_dialog(ui, designer, connections, &mut actions);
         add_column_dialog(ui, column_editor, &mut actions);
         rename_dialog(ui, rename, &mut actions);
         group_dialog(ui, group_edit, groups, &mut actions);
@@ -3356,132 +3356,379 @@ fn row_editor_dialog(ui: &mut Ui<'_>, editor: &mut Option<RowEditor>, actions: &
 fn designer_dialog(
     ui: &mut Ui<'_>,
     designer: &mut Option<TableDesigner>,
+    connections: &[ConnState],
     actions: &mut Vec<Action>,
 ) {
     let Some(designer) = designer.as_mut() else {
         return;
     };
     let editing = designer.table.clone();
-    let title = if editing.is_some() {
-        "表设计器"
+    let is_new = editing.is_none();
+    let title = if is_new { "新建表" } else { "表设计器" };
+    let description = if is_new {
+        format!("在 {} 中新建表，确认后立即执行建表语句", designer.schema)
     } else {
-        "新建表"
+        format!("{} · 改动会翻译成 ALTER 语句执行", designer.schema)
     };
+    let kind = connections
+        .iter()
+        .find(|conn| conn.cfg.id == designer.conn)
+        .map(|conn| conn.cfg.kind);
     let types: Vec<(String, String)> = COLUMN_TYPES
         .iter()
         .map(|item| (item.to_string(), item.to_string()))
         .collect();
-    ui.dialog("table-designer").title(title).children(|ui| {
-        ui.column().w_fill().gap(8).children(|ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("表名").text_sm().muted();
-                ui.text_input(&mut designer.name)
-                    .placeholder("表名")
-                    .w_fill();
-                ui.text(format_args!("模式 {}", designer.schema))
-                    .text_sm()
-                    .muted();
-            });
-            if let Some(notice) = &designer.notice {
-                ui.alert(notice.clone()).warning();
+    let theme = ui.theme();
+    let line = theme.border;
+    let danger = theme.danger;
+
+    // 逐列校验，供行内提示与底部统计共用。
+    let names: Vec<String> = designer
+        .columns
+        .iter()
+        .map(|column| column.name.trim().to_ascii_lowercase())
+        .collect();
+    let issues: Vec<Option<&'static str>> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if name.is_empty() {
+                Some("列名不能为空")
+            } else if names.iter().filter(|other| *other == name).count() > 1 {
+                Some("列名重复")
+            } else if designer.columns[index].data_type.trim().is_empty() {
+                Some("请填写类型")
+            } else {
+                None
             }
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text("列名").text_sm().muted().w_fill();
-                ui.text("类型").text_sm().muted().w(170);
-                ui.text("").w(26);
-            });
-            let count = designer.columns.len();
-            ui.scroll().w_fill().max_h(400).children(|ui| {
-                for index in 0..count {
-                    ui.container(Style::column().w_fill().py(4).gap(4))
-                        .children(|ui| {
-                            let mut options = types.clone();
-                            let current = designer.columns[index].data_type.clone();
-                            if !types.iter().any(|(_, label)| label == &current) {
-                                options.push((current.clone(), current.clone()));
-                            }
-                            let original = designer.columns[index].original_name.clone();
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.container(Style::row().w_fill()).children(|ui| {
-                                    ui.text_input(&mut designer.columns[index].name)
-                                        .placeholder("列名")
-                                        .w_fill();
+        })
+        .collect();
+    let issue_count = issues.iter().filter(|issue| issue.is_some()).count();
+    let mut remove: Option<usize> = None;
+    let mut choose_pk: Option<usize> = None;
+    let mut add_column = false;
+
+    ui.sheet("table-designer")
+        .title(title)
+        .description(description)
+        .size(860)
+        .children(|ui| {
+            ui.column().w_fill().h_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("表名").text_sm().muted();
+                    ui.text_input(&mut designer.name)
+                        .placeholder("表名")
+                        .small()
+                        .w_fill();
+                    ui.badge(format!("模式 {}", designer.schema));
+                });
+                if let Some(notice) = &designer.notice {
+                    ui.alert(notice.clone()).warning();
+                }
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("列").text_sm().muted();
+                    ui.badge(format!("{} 列", designer.columns.len()));
+                    if issue_count > 0 {
+                        ui.badge(format!("{issue_count} 处待修正")).danger();
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("添加列")
+                        .small()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .clicked()
+                    {
+                        add_column = true;
+                    }
+                });
+                if designer.columns.is_empty() {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .items_center()
+                            .justify_center()
+                            .gap(6)
+                            .border(1, line)
+                            .rounded(8),
+                    )
+                    .children(|ui| {
+                        ui.text("还没有列").muted();
+                        ui.text("点上方「添加列」开始定义表结构")
+                            .text_sm()
+                            .muted();
+                    });
+                } else {
+                    let columns = [
+                        TableColumn::new("#").w(36).align(Align::End),
+                        TableColumn::new("列名").w_fill(),
+                        TableColumn::new("类型").w(190),
+                        TableColumn::new("主键").w(46).align(Align::Center),
+                        TableColumn::new("非空").w(46).align(Align::Center),
+                        TableColumn::new("默认值").w(170),
+                        TableColumn::new("").w(44),
+                    ];
+                    let rows = designer.columns.len();
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .border(1, line)
+                            .rounded(8)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        ui.table(&columns, rows)
+                            .h_fill()
+                            .row_height(40.0)
+                            .show(|row, index| {
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .justify_end()
+                                            .pr(6),
+                                    )
+                                    .children(|ui| match issues.get(index).copied().flatten() {
+                                        Some(issue) => {
+                                            ui.badge("!").danger().tooltip(issue);
+                                        }
+                                        None if !is_new
+                                            && designer.columns[index].original_name.is_none() =>
+                                        {
+                                            ui.badge("新").primary().tooltip("新增列");
+                                        }
+                                        None => {
+                                            ui.text(index + 1).text_sm().muted();
+                                        }
+                                    });
                                 });
-                                ui.container(Style::row().w(170)).children(|ui| {
-                                    ui.select(&mut designer.columns[index].data_type, &options)
-                                        .w_fill();
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(6),
+                                    )
+                                    .children(|ui| {
+                                        ui.text_input(&mut designer.columns[index].name)
+                                            .placeholder("列名")
+                                            .small()
+                                            .w_fill();
+                                    });
                                 });
-                                if ui
-                                    .button("")
-                                    .icon(IconName::MinusCircle)
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .tooltip("删除该列")
-                                    .clicked()
-                                {
-                                    designer.columns.remove(index);
-                                }
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(4)
+                                            .gap(2),
+                                    )
+                                    .children(|ui| {
+                                        if designer.columns[index].custom_type {
+                                            ui.text_input(
+                                                &mut designer.columns[index].data_type,
+                                            )
+                                            .placeholder("如 VARCHAR(100)")
+                                            .small()
+                                            .mono()
+                                            .w_fill();
+                                            if ui
+                                                .button("")
+                                                .icon(IconName::ChevronDown)
+                                                .ghost()
+                                                .small()
+                                                .icon_only()
+                                                .tooltip("改用常用类型")
+                                                .clicked()
+                                            {
+                                                designer.columns[index].custom_type = false;
+                                                designer.columns[index].data_type =
+                                                    String::from("TEXT");
+                                            }
+                                        } else {
+                                            ui.select(
+                                                &mut designer.columns[index].data_type,
+                                                &types,
+                                            )
+                                            .small()
+                                            .w_fill();
+                                            if ui
+                                                .button("")
+                                                .icon(IconName::Edit)
+                                                .ghost()
+                                                .small()
+                                                .icon_only()
+                                                .tooltip("自定义类型")
+                                                .clicked()
+                                            {
+                                                designer.columns[index].custom_type = true;
+                                            }
+                                        }
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .children(|ui| {
+                                        if is_new {
+                                            let changed = ui
+                                                .checkbox(
+                                                    &mut designer.columns[index].primary_key,
+                                                    "",
+                                                )
+                                                .response()
+                                                .changed();
+                                            if changed
+                                                && designer.columns[index].primary_key
+                                            {
+                                                choose_pk = Some(index);
+                                            }
+                                        } else if designer.columns[index].primary_key {
+                                            ui.badge("PK").primary();
+                                        } else {
+                                            ui.text("—").muted();
+                                        }
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .children(|ui| {
+                                        ui.checkbox(
+                                            &mut designer.columns[index].not_null,
+                                            "",
+                                        );
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .px(4),
+                                    )
+                                    .children(|ui| {
+                                        ui.text_input(&mut designer.columns[index].default)
+                                            .placeholder("默认值")
+                                            .small()
+                                            .mono()
+                                            .w_fill();
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
+                                            .justify_center(),
+                                    )
+                                    .children(|ui| {
+                                        if ui
+                                            .button("")
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .small()
+                                            .icon_only()
+                                            .tooltip("删除该列")
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                    });
+                                });
                             });
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                if editing.is_some() {
-                                    // 已有表不支持在界面里改主键，这里只做展示。
-                                    if designer.columns[index].primary_key {
-                                        ui.badge("PK").primary();
-                                    }
-                                } else {
-                                    ui.switch(&mut designer.columns[index].primary_key, "主键");
-                                }
-                                ui.switch(&mut designer.columns[index].not_null, "非空");
-                                ui.container(Style::row().w_fill()).children(|ui| {
-                                    ui.text_input(&mut designer.columns[index].default)
-                                        .small()
-                                        .placeholder("默认值")
-                                        .w_fill();
+                    });
+                }
+                if is_new {
+                    if let Some(kind) = kind {
+                        if let Ok(sql) = crate::app::create_table_sql(
+                            kind,
+                            &designer.schema,
+                            &designer.name,
+                            &designer.columns,
+                        ) {
+                            ui.collapsible("预览建表 SQL").children(|ui| {
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .p(10)
+                                        .gap(4)
+                                        .bg(theme.muted)
+                                        .rounded(6),
+                                )
+                                .children(|ui| {
+                                    ui.text(sql).mono().text_sm().selectable();
                                 });
-                                match &original {
-                                    Some(name) => {
-                                        ui.badge(format_args!("原有 {name}"));
-                                    }
-                                    None => {
-                                        ui.badge("新列").primary();
-                                    }
-                                }
                             });
-                        });
-                    if designer.columns.len() < count {
-                        // 删掉了一列，下一帧再渲染剩下的。
-                        break;
+                        }
                     }
                 }
-            });
-            if ui
-                .button("添加列")
-                .small()
-                .outline()
-                .icon(IconName::Plus)
-                .clicked()
-            {
-                let index = designer.columns.len();
-                designer.columns.push(ColumnDraft::new(index));
-            }
-            if let Some(error) = &designer.error {
-                ui.alert(error.clone()).danger();
-            }
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("取消").clicked() {
-                    ui.close_dialog("table-designer");
+                if let Some(error) = &designer.error {
+                    ui.alert(error.clone()).danger();
                 }
-                if editing.is_some() {
-                    if ui.button("保存结构").primary().clicked() {
-                        actions.push(Action::SaveTableDesigner);
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if issue_count > 0 {
+                        ui.text(format!("{issue_count} 处需要修正"))
+                            .text_sm()
+                            .text_color(danger);
+                    } else if designer.columns.is_empty() {
+                        ui.text("还没有列").text_sm().muted();
+                    } else {
+                        ui.text(format!("共 {} 列", designer.columns.len()))
+                            .text_sm()
+                            .muted();
                     }
-                } else if ui.button("创建").primary().clicked() {
-                    actions.push(Action::SaveNewTable);
-                }
+                    ui.spacer();
+                    if ui.button("取消").outline().clicked() {
+                        ui.close_dialog("table-designer");
+                    }
+                    if editing.is_some() {
+                        if ui.button("保存结构").primary().clicked() {
+                            actions.push(Action::SaveTableDesigner);
+                        }
+                    } else if ui.button("创建表").primary().clicked() {
+                        actions.push(Action::SaveNewTable);
+                    }
+                });
             });
         });
-    });
+
+    if let Some(index) = remove {
+        if index < designer.columns.len() {
+            designer.columns.remove(index);
+        }
+    }
+    if let Some(index) = choose_pk {
+        // 主键只能有一列，勾选时清掉其他列。
+        for (other, column) in designer.columns.iter_mut().enumerate() {
+            if other != index {
+                column.primary_key = false;
+            }
+        }
+    }
+    if add_column {
+        let index = designer.columns.len();
+        designer.columns.push(ColumnDraft::new(index));
+    }
 }
 
 fn add_column_dialog(
