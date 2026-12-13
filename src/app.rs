@@ -1984,6 +1984,9 @@ impl Studio {
                     nullable: value.is_none(),
                     default: None,
                     primary_key: false,
+                    comment: String::new(),
+                    extra: String::new(),
+                    collation: String::new(),
                 });
             edit_columns.push(info);
             nulls.push(value.is_none());
@@ -2339,15 +2342,21 @@ impl Studio {
         }
     }
 
-    fn build_create_table(&mut self) -> Option<String> {
+    fn build_create_table(&mut self) -> Option<Vec<String>> {
         let designer = self.designer.clone()?;
         let kind = self
             .connections
             .iter()
             .find(|c| c.cfg.id == designer.conn)
             .map(|c| c.cfg.kind)?;
-        match create_table_sql(kind, &designer.schema, &designer.name, &designer.columns) {
-            Ok(sql) => Some(sql),
+        match create_table_statements(
+            kind,
+            &designer.schema,
+            &designer.name,
+            &designer.comment,
+            &designer.columns,
+        ) {
+            Ok(statements) => Some(statements),
             Err(message) => {
                 if let Some(designer) = &mut self.designer {
                     designer.error = Some(message);
@@ -2358,23 +2367,32 @@ impl Studio {
     }
 
     fn save_new_table(&mut self) {
-        let Some(sql) = self.build_create_table() else {
+        let Some(statements) = self.build_create_table() else {
             return;
         };
         let Some(designer) = self.designer.clone() else {
             return;
         };
         self.designer = None;
-        self.run_ddl(
+        self.run_ddl_batch(
             designer.conn,
-            sql,
+            statements,
             Some(designer.schema),
             Some(designer.name),
         );
     }
 
     /// 打开已有表的表设计器，按当前列信息填充草稿。
-    fn open_table_designer(&mut self, conn_id: u64, schema: String, table: String) {        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
+    fn open_table_designer(&mut self, conn_id: u64, schema: String, table: String) {
+        let comment = self
+            .connections
+            .iter()
+            .find(|conn| conn.cfg.id == conn_id)
+            .and_then(|conn| conn.tables.get(&schema))
+            .and_then(|tables| tables.iter().find(|entry| entry.name == table))
+            .map(|entry| entry.comment.clone())
+            .unwrap_or_default();
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) {
             conn.request_columns(&schema, &table);
         }
         let Some(columns) = self.table_columns(conn_id, &schema, &table) else {
@@ -2387,8 +2405,8 @@ impl Studio {
             .find(|c| c.cfg.id == conn_id)
             .map(|c| c.cfg.kind);
         let notice = match kind {
-            Some(kind) if kind.is_file() => Some(String::from(
-                "SQLite 只能通过 ALTER 增删列、重命名列与表；修改类型 / NOT NULL / 默认值需要重建表。",
+            Some(DbKind::Sqlite) => Some(String::from(
+                "SQLite 不支持原生表 / 字段备注；修改类型 / NOT NULL / 默认值需要重建表。",
             )),
             _ => None,
         };
@@ -2397,6 +2415,8 @@ impl Studio {
             schema,
             name: table.clone(),
             table: Some(table),
+            comment: comment.clone(),
+            original_comment: comment,
             columns: columns.iter().map(ColumnDraft::from_column).collect(),
             original: columns,
             error: None,
@@ -2488,7 +2508,7 @@ impl Studio {
         }
     }
 
-    /// 把表设计器的改动翻译成一组 ALTER 语句，按顺序执行。
+    /// 把表设计器的结构与备注改动翻译成一组 DDL，按顺序执行。
     fn save_table_designer(&mut self) {
         let Some(designer) = self.designer.clone() else {
             return;
@@ -2545,6 +2565,18 @@ impl Studio {
             let column_name = draft.name.trim();
             let Some(original_name) = draft.original_name.clone() else {
                 statements.push(add_column_sql(kind, &object, draft));
+                if !inline_comments(kind)
+                    && let Some(sql) = column_comment_sql(
+                        kind,
+                        &designer.schema,
+                        &name,
+                        column_name,
+                        None,
+                        &draft.comment,
+                    )
+                {
+                    statements.push(sql);
+                }
                 continue;
             };
             let Some(original) = designer
@@ -2566,29 +2598,55 @@ impl Studio {
                     db::quote_ident(kind, column_name)
                 ));
             }
-            if draft.primary_key {
-                continue;
-            }
-            let type_changed = draft.data_type.trim().to_ascii_uppercase()
-                != original.data_type.trim().to_ascii_uppercase();
-            let null_changed = draft.not_null == original.nullable;
+            let type_changed = !draft.primary_key
+                && draft.data_type.trim().to_ascii_uppercase()
+                    != original.data_type.trim().to_ascii_uppercase();
+            let null_changed = !draft.primary_key && draft.not_null == original.nullable;
             let old_default = original.default.clone().unwrap_or_default();
-            let default_changed = draft.default.trim() != old_default.trim();
-            if !(type_changed || null_changed || default_changed) {
+            let default_changed =
+                !draft.primary_key && draft.default.trim() != old_default.trim();
+            let comment_changed = draft.comment.trim() != original.comment.trim();
+            if !(type_changed || null_changed || default_changed || comment_changed) {
                 continue;
             }
             match kind.driver() {
                 DbDriver::Sqlite => unsupported.push(column_name.to_string()),
                 DbDriver::MySql => {
+                    let extra = original.extra.to_ascii_uppercase();
+                    if extra.contains("STORED GENERATED") || extra.contains("VIRTUAL GENERATED") {
+                        self.designer_error(format!(
+                            "MySQL 生成列「{column_name}」请使用 SQL 编辑器修改，避免丢失生成表达式"
+                        ));
+                        return;
+                    }
                     let mut part = format!(
                         "ALTER TABLE {object} MODIFY COLUMN {} {}",
                         db::quote_ident(kind, column_name),
                         dialect_type(kind, &draft.data_type)
                     );
+                    if !type_changed && !original.collation.is_empty() {
+                        let charset = original.collation.split('_').next().unwrap_or("");
+                        part.push_str(&format!(
+                            " CHARACTER SET {} COLLATE {}",
+                            db::quote_ident(kind, charset),
+                            db::quote_ident(kind, &original.collation)
+                        ));
+                    }
                     part.push_str(if draft.not_null { " NOT NULL" } else { " NULL" });
                     if !draft.default.trim().is_empty() {
                         part.push_str(&format!(" DEFAULT {}", draft.default.trim()));
                     }
+                    if extra.contains("AUTO_INCREMENT") {
+                        part.push_str(" AUTO_INCREMENT");
+                    }
+                    if let Some(index) = extra.find("ON UPDATE") {
+                        part.push(' ');
+                        part.push_str(&original.extra[index..]);
+                    }
+                    if extra.contains("INVISIBLE") {
+                        part.push_str(" INVISIBLE");
+                    }
+                    append_inline_column_comment(kind, &mut part, &draft.comment);
                     statements.push(part);
                 }
                 DbDriver::Postgres | DbDriver::DuckDb => {
@@ -2619,6 +2677,16 @@ impl Studio {
                             )
                         });
                     }
+                    if let Some(sql) = column_comment_sql(
+                        kind,
+                        &designer.schema,
+                        &name,
+                        column_name,
+                        Some(&original.comment),
+                        &draft.comment,
+                    ) {
+                        statements.push(sql);
+                    }
                 }
                 DbDriver::SqlServer => {
                     if type_changed || null_changed {
@@ -2632,9 +2700,31 @@ impl Studio {
                     if default_changed {
                         unsupported.push(column_name.to_string());
                     }
+                    if let Some(sql) = column_comment_sql(
+                        kind,
+                        &designer.schema,
+                        &name,
+                        column_name,
+                        Some(&original.comment),
+                        &draft.comment,
+                    ) {
+                        statements.push(sql);
+                    }
                 }
                 DbDriver::ClickHouse => {
-                    unsupported.push(column_name.to_string());
+                    if type_changed || null_changed || default_changed {
+                        unsupported.push(column_name.to_string());
+                    }
+                    if let Some(sql) = column_comment_sql(
+                        kind,
+                        &designer.schema,
+                        &name,
+                        column_name,
+                        Some(&original.comment),
+                        &draft.comment,
+                    ) {
+                        statements.push(sql);
+                    }
                 }
             }
         }
@@ -2658,8 +2748,17 @@ impl Studio {
                 ));
             }
         }
+        if let Some(sql) = table_comment_sql(
+            kind,
+            &designer.schema,
+            &name,
+            &designer.original_comment,
+            &designer.comment,
+        ) {
+            statements.push(sql);
+        }
         if statements.is_empty() {
-            self.designer_error(String::from("没有检测到结构改动"));
+            self.designer_error(String::from("没有检测到结构或备注改动"));
             return;
         }
         self.designer = None;
@@ -2706,26 +2805,36 @@ impl Studio {
             }
             return;
         }
-        let mut sql = format!(
-            "ALTER TABLE {} ADD COLUMN {} {}",
-            db::object_name(kind, &editor.schema, &editor.table),
-            db::quote_ident(kind, &name),
-            dialect_type(kind, &editor.draft.data_type)
-        );
-        if editor.draft.not_null {
-            if editor.draft.default.trim().is_empty() && kind.driver() != DbDriver::MySql {
-                if let Some(editor) = &mut self.column_editor {
-                    editor.error = Some(String::from("NOT NULL 需要填写默认值"));
-                }
-                return;
+        if editor.draft.not_null
+            && editor.draft.default.trim().is_empty()
+            && kind.driver() != DbDriver::MySql
+        {
+            if let Some(editor) = &mut self.column_editor {
+                editor.error = Some(String::from("NOT NULL 需要填写默认值"));
             }
-            sql.push_str(" NOT NULL");
+            return;
         }
-        if !editor.draft.default.trim().is_empty() {
-            sql.push_str(&format!(" DEFAULT {}", editor.draft.default.trim()));
+        let object = db::object_name(kind, &editor.schema, &editor.table);
+        let mut statements = vec![add_column_sql(kind, &object, &editor.draft)];
+        if !inline_comments(kind)
+            && let Some(sql) = column_comment_sql(
+                kind,
+                &editor.schema,
+                &editor.table,
+                &name,
+                None,
+                &editor.draft.comment,
+            )
+        {
+            statements.push(sql);
         }
         self.column_editor = None;
-        self.run_ddl(editor.conn, sql, Some(editor.schema), Some(editor.table));
+        self.run_ddl_batch(
+            editor.conn,
+            statements,
+            Some(editor.schema),
+            Some(editor.table),
+        );
     }
 
     fn save_rename_table(&mut self) {
@@ -3695,6 +3804,8 @@ impl Studio {
                     schema,
                     name: String::new(),
                     table: None,
+                    comment: String::new(),
+                    original_comment: String::new(),
                     columns: vec![ColumnDraft::new(0)],
                     original: Vec::new(),
                     error: None,
@@ -4282,11 +4393,63 @@ fn where_clause(kind: DbKind, identity: &[(String, String, Option<String>)]) -> 
         .join(" AND ")
 }
 
-/// 生成建表语句。执行与界面预览共用同一套逻辑。
+/// 数据库是否支持原生表和字段备注。
+pub fn supports_comments(kind: DbKind) -> bool {
+    kind.driver() != DbDriver::Sqlite
+}
+
+fn inline_comments(kind: DbKind) -> bool {
+    matches!(kind.driver(), DbDriver::MySql | DbDriver::ClickHouse)
+}
+
+fn append_inline_column_comment(kind: DbKind, sql: &mut String, comment: &str) {
+    if inline_comments(kind) && !comment.trim().is_empty() {
+        sql.push_str(&format!(" COMMENT {}", db::sql_str(comment.trim())));
+    }
+}
+
+/// 生成建表及备注语句。执行与界面预览共用同一套逻辑。
+pub fn create_table_statements(
+    kind: DbKind,
+    schema: &str,
+    name: &str,
+    table_comment: &str,
+    columns: &[ColumnDraft],
+) -> Result<Vec<String>, String> {
+    let name = name.trim();
+    let mut statements = vec![create_table_sql(
+        kind,
+        schema,
+        name,
+        table_comment,
+        columns,
+    )?];
+    if !inline_comments(kind) {
+        if let Some(sql) = table_comment_sql(kind, schema, name, "", table_comment) {
+            statements.push(sql);
+        }
+        for column in columns {
+            if let Some(sql) = column_comment_sql(
+                kind,
+                schema,
+                name,
+                column.name.trim(),
+                None,
+                &column.comment,
+            ) {
+                statements.push(sql);
+            }
+        }
+    }
+    Ok(statements)
+}
+
+/// 生成建表语句；MySQL / ClickHouse 的备注直接写在 CREATE TABLE 中。
 pub fn create_table_sql(
     kind: DbKind,
     schema: &str,
     name: &str,
+    table_comment: &str,
     columns: &[ColumnDraft],
 ) -> Result<String, String> {
     let name = name.trim();
@@ -4326,6 +4489,7 @@ pub fn create_table_sql(
         if !column.default.trim().is_empty() {
             part.push_str(&format!(" DEFAULT {}", column.default.trim()));
         }
+        append_inline_column_comment(kind, &mut part, &column.comment);
         parts.push(part);
     }
     if primary_count > 1 {
@@ -4338,10 +4502,136 @@ pub fn create_table_sql(
         parts.push(format!("PRIMARY KEY ({primary_columns})"));
     }
     let object = db::object_name(kind, schema, name);
-    Ok(format!(
+    let mut sql = format!(
         "CREATE TABLE {object} (\n    {}\n)",
         parts.join(",\n    ")
-    ))
+    );
+    if !table_comment.trim().is_empty() {
+        match kind.driver() {
+            DbDriver::MySql => sql.push_str(&format!(
+                " COMMENT = {}",
+                db::sql_str(table_comment.trim())
+            )),
+            DbDriver::ClickHouse => {
+                sql.push_str(&format!(" COMMENT {}", db::sql_str(table_comment.trim())))
+            }
+            _ => {}
+        }
+    }
+    Ok(sql)
+}
+
+/// 已有表的备注变更；空备注表示清除。
+fn table_comment_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    original: &str,
+    comment: &str,
+) -> Option<String> {
+    let original = original.trim();
+    let comment = comment.trim();
+    if original == comment {
+        return None;
+    }
+    let object = db::object_name(kind, schema, table);
+    match kind.driver() {
+        DbDriver::Sqlite => None,
+        DbDriver::MySql => Some(format!(
+            "ALTER TABLE {object} COMMENT = {}",
+            db::sql_str(comment)
+        )),
+        DbDriver::ClickHouse => Some(format!(
+            "ALTER TABLE {object} MODIFY COMMENT {}",
+            db::sql_str(comment)
+        )),
+        DbDriver::Postgres | DbDriver::DuckDb => Some(format!(
+            "COMMENT ON TABLE {object} IS {}",
+            if comment.is_empty() {
+                String::from("NULL")
+            } else {
+                db::sql_str(comment)
+            }
+        )),
+        DbDriver::SqlServer => {
+            sqlserver_extended_property_sql(schema, table, None, original, comment)
+        }
+    }
+}
+
+/// 新增或已有字段的备注变更；MySQL 由 MODIFY COLUMN 统一处理。
+fn column_comment_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    column: &str,
+    original: Option<&str>,
+    comment: &str,
+) -> Option<String> {
+    let original = original.unwrap_or("").trim();
+    let comment = comment.trim();
+    if original == comment {
+        return None;
+    }
+    let object = db::object_name(kind, schema, table);
+    let column_name = db::quote_ident(kind, column);
+    match kind.driver() {
+        DbDriver::Sqlite | DbDriver::MySql => None,
+        DbDriver::ClickHouse => Some(format!(
+            "ALTER TABLE {object} COMMENT COLUMN {column_name} {}",
+            db::sql_str(comment)
+        )),
+        DbDriver::Postgres | DbDriver::DuckDb => Some(format!(
+            "COMMENT ON COLUMN {object}.{column_name} IS {}",
+            if comment.is_empty() {
+                String::from("NULL")
+            } else {
+                db::sql_str(comment)
+            }
+        )),
+        DbDriver::SqlServer => sqlserver_extended_property_sql(
+            schema,
+            table,
+            Some(column),
+            original,
+            comment,
+        ),
+    }
+}
+
+/// SQL Server 使用 MS_Description 扩展属性保存备注。
+fn sqlserver_extended_property_sql(
+    schema: &str,
+    table: &str,
+    column: Option<&str>,
+    original: &str,
+    comment: &str,
+) -> Option<String> {
+    let operation = if comment.is_empty() {
+        "drop"
+    } else if original.is_empty() {
+        "add"
+    } else {
+        "update"
+    };
+    let database = db::quote_ident(DbKind::SqlServer, schema);
+    let mut sql = format!(
+        "EXEC {database}.sys.sp_{operation}extendedproperty @name = N'MS_Description'"
+    );
+    if operation != "drop" {
+        sql.push_str(&format!(", @value = N{}", db::sql_str(comment)));
+    }
+    sql.push_str(&format!(
+        ", @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N{}",
+        db::sql_str(table)
+    ));
+    if let Some(column) = column {
+        sql.push_str(&format!(
+            ", @level2type = N'COLUMN', @level2name = N{}",
+            db::sql_str(column)
+        ));
+    }
+    Some(sql)
 }
 
 /// 生成创建索引的语句。
@@ -4432,6 +4722,7 @@ fn add_column_sql(kind: DbKind, object: &str, draft: &ColumnDraft) -> String {
     if !draft.default.trim().is_empty() {
         sql.push_str(&format!(" DEFAULT {}", draft.default.trim()));
     }
+    append_inline_column_comment(kind, &mut sql, &draft.comment);
     sql
 }
 
@@ -4779,7 +5070,9 @@ fn json_cell_text(value: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod designer_tests {
-    use super::create_table_sql;
+    use super::{
+        column_comment_sql, create_table_sql, create_table_statements, table_comment_sql,
+    };
     use crate::model::{ColumnDraft, DbKind};
 
     fn column(name: &str, primary_key: bool, not_null: bool) -> ColumnDraft {
@@ -4790,6 +5083,7 @@ mod designer_tests {
             primary_key,
             not_null,
             default: String::new(),
+            comment: String::new(),
             original_name: None,
         }
     }
@@ -4800,6 +5094,7 @@ mod designer_tests {
             DbKind::Postgres,
             "public",
             "memberships",
+            "",
             &[
                 column("tenant_id", true, false),
                 column("user_id", true, false),
@@ -4820,6 +5115,7 @@ mod designer_tests {
             DbKind::Sqlite,
             "main",
             "notes",
+            "",
             &[column("id", true, false), column("folder_id", false, false)],
         )
         .unwrap();
@@ -4833,6 +5129,7 @@ mod designer_tests {
             DbKind::Sqlite,
             "main",
             "bad_table",
+            "",
             &[column("id", true, false), column("ID", false, false)],
         )
         .unwrap_err();
@@ -4846,6 +5143,7 @@ mod designer_tests {
             DbKind::Sqlite,
             "main",
             "memberships",
+            "",
             &[
                 column("tenant_id", true, false),
                 column("user_id", true, false),
@@ -4859,6 +5157,145 @@ mod designer_tests {
         conn.execute("INSERT INTO memberships VALUES (1, 2)", [])
             .unwrap();
         assert!(conn.execute("INSERT INTO memberships VALUES (1, NULL)", []).is_err());
+    }
+
+    #[test]
+    fn mysql_create_inlines_and_escapes_comments() {
+        let mut id = column("tenant_id", true, false);
+        id.comment = String::from("租户's");
+        let statements = create_table_statements(
+            DbKind::MySql,
+            "app",
+            "memberships",
+            "成员's",
+            &[id],
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 1);
+        assert!(statements[0].contains("`tenant_id` BIGINT PRIMARY KEY NOT NULL COMMENT '租户''s'"));
+        assert!(statements[0].ends_with("COMMENT = '成员''s'"));
+    }
+
+    #[test]
+    fn postgres_create_adds_table_and_column_comments() {
+        let mut id = column("tenant_id", true, false);
+        id.comment = String::from("租户'编号");
+        let statements = create_table_statements(
+            DbKind::Postgres,
+            "public",
+            "memberships",
+            "成员'表",
+            &[id, column("role", false, true)],
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 3);
+        assert_eq!(
+            statements[1],
+            "COMMENT ON TABLE \"public\".\"memberships\" IS '成员''表'"
+        );
+        assert_eq!(
+            statements[2],
+            "COMMENT ON COLUMN \"public\".\"memberships\".\"tenant_id\" IS '租户''编号'"
+        );
+    }
+
+    #[test]
+    fn comments_can_be_updated_and_cleared() {
+        assert_eq!(
+            table_comment_sql(DbKind::Postgres, "public", "notes", "旧备注", "").unwrap(),
+            "COMMENT ON TABLE \"public\".\"notes\" IS NULL"
+        );
+        assert_eq!(
+            column_comment_sql(
+                DbKind::ClickHouse,
+                "app",
+                "notes",
+                "id",
+                Some("旧备注"),
+                "",
+            )
+            .unwrap(),
+            "ALTER TABLE `app`.`notes` COMMENT COLUMN `id` ''"
+        );
+        let added = table_comment_sql(DbKind::SqlServer, "app", "notes", "", "表备注").unwrap();
+        assert!(added.contains("sp_addextendedproperty"));
+        assert!(added.contains("@value = N'表备注'"));
+        let updated = column_comment_sql(
+            DbKind::SqlServer,
+            "app",
+            "notes",
+            "id",
+            Some("旧备注"),
+            "新备注",
+        )
+        .unwrap();
+        assert!(updated.contains("sp_updateextendedproperty"));
+        assert!(updated.contains("@level2name = N'id'"));
+        let dropped = table_comment_sql(DbKind::SqlServer, "app", "notes", "旧备注", "").unwrap();
+        assert!(dropped.contains("sp_dropextendedproperty"));
+        assert!(!dropped.contains("@value"));
+    }
+
+    #[test]
+    fn duckdb_comments_round_trip_and_clear() {
+        let mut id = column("id", true, false);
+        id.comment = String::from("字段备注");
+        let statements =
+            create_table_statements(DbKind::DuckDb, "main", "documented", "表备注", &[id])
+                .unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        for sql in statements {
+            conn.execute_batch(&sql).unwrap();
+        }
+        let table_comment: String = conn
+            .query_row(
+                "SELECT comment FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = 'documented'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let column_comment: String = conn
+            .query_row(
+                "SELECT comment FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = 'documented' AND column_name = 'id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_comment, "表备注");
+        assert_eq!(column_comment, "字段备注");
+
+        conn.execute_batch(
+            &table_comment_sql(DbKind::DuckDb, "main", "documented", "表备注", "").unwrap(),
+        )
+        .unwrap();
+        conn.execute_batch(
+            &column_comment_sql(
+                DbKind::DuckDb,
+                "main",
+                "documented",
+                "id",
+                Some("字段备注"),
+                "",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let remaining: String = conn
+            .query_row(
+                "SELECT COALESCE(comment, '') FROM duckdb_tables() WHERE schema_name = 'main' AND table_name = 'documented'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let remaining_column: String = conn
+            .query_row(
+                "SELECT COALESCE(comment, '') FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = 'documented' AND column_name = 'id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(remaining.is_empty());
+        assert!(remaining_column.is_empty());
     }
 }
 

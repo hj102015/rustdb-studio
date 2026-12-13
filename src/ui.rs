@@ -176,7 +176,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
         confirm_dialog(ui, connections, confirm, &mut actions);
         row_editor_dialog(ui, row_editor, &mut actions);
         designer_dialog(ui, designer, connections, &mut actions);
-        add_column_dialog(ui, column_editor, &mut actions);
+        add_column_dialog(ui, column_editor, connections, &mut actions);
         rename_dialog(ui, rename, &mut actions);
         indexes_dialog(ui, index_dialog, connections, &mut actions);
         row_detail_dialog(ui, row_detail, &mut actions);
@@ -3243,10 +3243,19 @@ fn table_inspector(
     let Some(conn) = connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
         return;
     };
+    let table_comment = conn
+        .tables
+        .get(schema)
+        .and_then(|tables| tables.iter().find(|entry| entry.name == table))
+        .map(|entry| entry.comment.clone())
+        .unwrap_or_default();
     ui.text(table.to_string());
     ui.text(format_args!("{} / {}", conn.cfg.kind.label(), schema))
         .muted()
         .text_sm();
+    if !table_comment.is_empty() {
+        ui.text(format_args!("备注：{table_comment}")).text_sm();
+    }
     let read_only = conn.cfg.read_only;
     ui.container(Style::default().h(8));
     ui.row().gap(6).children(|ui| {
@@ -3382,6 +3391,11 @@ fn table_inspector(
             if let Some(default) = &column.default {
                 ui.text(format_args!("默认值 {default}")).muted().text_sm();
             }
+            if !column.comment.is_empty() {
+                ui.text(format_args!("备注 {}", column.comment))
+                    .muted()
+                    .text_sm();
+            }
         }
     }
 }
@@ -3425,6 +3439,9 @@ fn column_inspector(
             .text_sm();
             if let Some(default) = info.default {
                 ui.text(format_args!("默认值：{default}")).text_sm();
+            }
+            if !info.comment.is_empty() {
+                ui.text(format_args!("备注：{}", info.comment)).text_sm();
             }
             ui.container(Style::default().h(8));
             if ui.button("复制列名").small().outline().clicked() {
@@ -3982,12 +3999,13 @@ fn designer_dialog(
     let description = if is_new {
         format!("在 {} 中新建表，确认后立即执行建表语句", designer.schema)
     } else {
-        format!("{} · 改动会翻译成 ALTER 语句执行", designer.schema)
+        format!("{} · 改动会翻译成 SQL 语句按顺序执行", designer.schema)
     };
     let kind = connections
         .iter()
         .find(|conn| conn.cfg.id == designer.conn)
         .map(|conn| conn.cfg.kind);
+    let comments_supported = kind.is_some_and(crate::app::supports_comments);
     let types: Vec<(String, String)> = COLUMN_TYPES
         .iter()
         .map(|item| (item.to_string(), item.to_string()))
@@ -4032,7 +4050,7 @@ fn designer_dialog(
     ui.sheet("table-designer")
         .title(title)
         .description(description)
-        .size(860)
+        .size(1040)
         .children(|ui| {
             ui.column().w_fill().h_fill().gap(10).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -4042,6 +4060,17 @@ fn designer_dialog(
                         .small()
                         .w_fill();
                     ui.badge(format!("模式 {}", designer.schema));
+                });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("表备注").text_sm().muted();
+                    if comments_supported {
+                        ui.text_input(&mut designer.comment)
+                            .placeholder("描述这张表的用途")
+                            .small()
+                            .w_fill();
+                    } else {
+                        ui.text("SQLite 不支持原生表备注").text_sm().muted();
+                    }
                 });
                 if let Some(notice) = &designer.notice {
                     ui.alert(notice.clone()).warning();
@@ -4092,7 +4121,8 @@ fn designer_dialog(
                         TableColumn::new("类型").w(190),
                         TableColumn::new("主键").w(46).align(Align::Center),
                         TableColumn::new("非空").w(46).align(Align::Center),
-                        TableColumn::new("默认值").w(170),
+                        TableColumn::new("默认值").w(150),
+                        TableColumn::new("字段备注").w(180),
                         TableColumn::new("").w(44),
                     ];
                     let rows = designer.columns.len();
@@ -4273,6 +4303,25 @@ fn designer_dialog(
                                             .w_fill()
                                             .h_fill()
                                             .items_center()
+                                            .px(4),
+                                    )
+                                    .children(|ui| {
+                                        if comments_supported {
+                                            ui.text_input(&mut designer.columns[index].comment)
+                                                .placeholder("字段备注")
+                                                .small()
+                                                .w_fill();
+                                        } else {
+                                            ui.text("—").muted();
+                                        }
+                                    });
+                                });
+                                row.cell(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .items_center()
                                             .justify_center(),
                                     )
                                     .children(|ui| {
@@ -4294,6 +4343,8 @@ fn designer_dialog(
                 }
                 ui.text(if is_new {
                     "可勾选多个主键列组成联合主键，主键列会自动设为 NOT NULL"
+                } else if comments_supported {
+                    "表备注和字段备注可直接修改；已有表的主键仅展示"
                 } else {
                     "已有表的主键仅展示，不在这里修改；新建表支持多列联合主键"
                 })
@@ -4301,13 +4352,15 @@ fn designer_dialog(
                 .muted();
                 if is_new
                     && let Some(kind) = kind
-                    && let Ok(sql) = crate::app::create_table_sql(
+                    && let Ok(statements) = crate::app::create_table_statements(
                         kind,
                         &designer.schema,
                         &designer.name,
+                        &designer.comment,
                         &designer.columns,
                     )
                 {
+                    let sql = statements.join(";\n\n");
                     ui.collapsible("预览建表 SQL").children(|ui| {
                         ui.container(
                             Style::column()
@@ -4342,7 +4395,7 @@ fn designer_dialog(
                         ui.close_dialog("table-designer");
                     }
                     if editing.is_some() {
-                        if ui.button("保存结构").primary().disabled(invalid).clicked() {
+                        if ui.button("保存修改").primary().disabled(invalid).clicked() {
                             actions.push(Action::SaveTableDesigner);
                         }
                     } else if ui
@@ -4698,11 +4751,16 @@ fn row_detail_dialog(
 fn add_column_dialog(
     ui: &mut Ui<'_>,
     editor: &mut Option<ColumnEditor>,
+    connections: &[ConnState],
     actions: &mut Vec<Action>,
 ) {
     let Some(editor) = editor.as_mut() else {
         return;
     };
+    let comments_supported = connections
+        .iter()
+        .find(|conn| conn.cfg.id == editor.conn)
+        .is_some_and(|conn| crate::app::supports_comments(conn.cfg.kind));
     let types: Vec<(String, String)> = COLUMN_TYPES
         .iter()
         .map(|item| (item.to_string(), item.to_string()))
@@ -4724,6 +4782,15 @@ fn add_column_dialog(
                     .children(|ui| {
                         ui.text_input(&mut editor.draft.default).w_fill();
                     });
+                ui.field("字段备注").children(|ui| {
+                    if comments_supported {
+                        ui.text_input(&mut editor.draft.comment)
+                            .placeholder("描述这个字段的含义")
+                            .w_fill();
+                    } else {
+                        ui.text("SQLite 不支持原生字段备注").text_sm().muted();
+                    }
+                });
             });
             ui.switch(&mut editor.draft.not_null, "NOT NULL");
             if let Some(error) = &editor.error {

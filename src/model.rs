@@ -312,6 +312,7 @@ impl NodeKey {
 pub struct TableEntry {
     pub name: String,
     pub is_view: bool,
+    pub comment: String,
 }
 
 /// 一列的元数据。
@@ -322,6 +323,10 @@ pub struct ColumnInfo {
     pub nullable: bool,
     pub default: Option<String>,
     pub primary_key: bool,
+    pub comment: String,
+    /// MySQL 的 EXTRA 与排序规则，用于 MODIFY 时保留原列属性。
+    pub extra: String,
+    pub collation: String,
 }
 
 /// 结果集的列。
@@ -625,6 +630,7 @@ pub struct ColumnDraft {
     pub primary_key: bool,
     pub not_null: bool,
     pub default: String,
+    pub comment: String,
     /// 编辑已有表时这一列原来的名字，新增列为 `None`。
     pub original_name: Option<String>,
 }
@@ -642,6 +648,7 @@ impl ColumnDraft {
             primary_key: index == 0,
             not_null: false,
             default: String::new(),
+            comment: String::new(),
             original_name: None,
         }
     }
@@ -657,6 +664,7 @@ impl ColumnDraft {
             primary_key: column.primary_key,
             not_null: !column.nullable,
             default: column.default.clone().unwrap_or_default(),
+            comment: column.comment.clone(),
             original_name: Some(column.name.clone()),
         }
     }
@@ -670,6 +678,8 @@ pub struct TableDesigner {
     pub name: String,
     /// 编辑已有表时为原表名。
     pub table: Option<String>,
+    pub comment: String,
+    pub original_comment: String,
     pub columns: Vec<ColumnDraft>,
     /// 编辑已有表时的原始列信息。
     pub original: Vec<ColumnInfo>,

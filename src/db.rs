@@ -716,32 +716,56 @@ impl Engine {
     fn tables(&mut self, schema: &str) -> Result<Vec<TableEntry>, String> {
         let sql = match self {
             Engine::Sqlite(_) => String::from(
-                "SELECT name, type FROM sqlite_master \
+                "SELECT name, type, '' FROM sqlite_master \
                  WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
                  ORDER BY type, name",
             ),
             Engine::Postgres(_) => format!(
-                "SELECT table_name, table_type FROM information_schema.tables \
-                 WHERE table_schema = {} ORDER BY table_name",
+                "SELECT t.table_name, t.table_type, COALESCE(\
+                    pg_catalog.obj_description(\
+                        pg_catalog.to_regclass(\
+                            pg_catalog.quote_ident(t.table_schema) || '.' || \
+                            pg_catalog.quote_ident(t.table_name)\
+                        )::oid,\
+                        'pg_class'\
+                    ), '') \
+                 FROM information_schema.tables t \
+                 WHERE t.table_schema = {} ORDER BY t.table_name",
                 sql_str(schema)
             ),
             Engine::MySql(_) => format!(
-                "SELECT table_name, table_type FROM information_schema.tables \
+                "SELECT table_name, table_type, COALESCE(table_comment, '') \
+                 FROM information_schema.tables \
                  WHERE table_schema = {} ORDER BY table_name",
                 sql_str(schema)
             ),
             Engine::DuckDb(_) => format!(
-                "SELECT table_name, table_type FROM information_schema.tables \
-                 WHERE table_schema = {} ORDER BY table_name",
+                "SELECT table_name, 'BASE TABLE', COALESCE(comment, '') \
+                 FROM duckdb_tables() WHERE schema_name = {} \
+                 UNION ALL \
+                 SELECT view_name, 'VIEW', COALESCE(comment, '') \
+                 FROM duckdb_views() WHERE schema_name = {} \
+                 ORDER BY 1",
+                sql_str(schema),
                 sql_str(schema)
             ),
-            Engine::SqlServer(_) => format!(
-                "SELECT TABLE_NAME, TABLE_TYPE FROM {}.INFORMATION_SCHEMA.TABLES \
-                 WHERE TABLE_SCHEMA = 'dbo' ORDER BY TABLE_NAME",
-                quote_ident(DbKind::SqlServer, schema)
-            ),
+            Engine::SqlServer(_) => {
+                let db = quote_ident(DbKind::SqlServer, schema);
+                format!(
+                    "SELECT t.TABLE_NAME, t.TABLE_TYPE, \
+                        COALESCE(CAST(ep.value AS NVARCHAR(MAX)), '') \
+                     FROM {db}.INFORMATION_SCHEMA.TABLES t \
+                     LEFT JOIN {db}.sys.schemas s ON s.name = t.TABLE_SCHEMA \
+                     LEFT JOIN {db}.sys.objects o \
+                       ON o.schema_id = s.schema_id AND o.name = t.TABLE_NAME \
+                     LEFT JOIN {db}.sys.extended_properties ep \
+                       ON ep.class = 1 AND ep.major_id = o.object_id \
+                      AND ep.minor_id = 0 AND ep.name = 'MS_Description' \
+                     WHERE t.TABLE_SCHEMA = 'dbo' ORDER BY t.TABLE_NAME"
+                )
+            }
             Engine::ClickHouse(_) => format!(
-                "SELECT name, engine FROM system.tables \
+                "SELECT name, engine, COALESCE(comment, '') FROM system.tables \
                  WHERE database = {} ORDER BY name",
                 sql_str(schema)
             ),
@@ -757,6 +781,7 @@ impl Engine {
                 Some(TableEntry {
                     name,
                     is_view: kind.contains("view"),
+                    comment: row.get(2).and_then(|v| v.clone()).unwrap_or_default(),
                 })
             })
             .collect())
@@ -778,6 +803,9 @@ impl Engine {
                             default: row.get(4).and_then(|v| v.clone()),
                             primary_key: row.get(5).and_then(|v| v.as_deref()).unwrap_or("0")
                                 != "0",
+                            comment: String::new(),
+                            extra: String::new(),
+                            collation: String::new(),
                         })
                     })
                     .collect())
@@ -795,7 +823,13 @@ impl Engine {
                               AND tc.table_schema = c.table_schema \
                               AND tc.table_name = c.table_name \
                               AND kcu.column_name = c.column_name \
-                        ) \
+                        ), COALESCE(pg_catalog.col_description(\
+                            pg_catalog.to_regclass(\
+                                pg_catalog.quote_ident(c.table_schema) || '.' || \
+                                pg_catalog.quote_ident(c.table_name)\
+                            )::oid,\
+                            c.ordinal_position\
+                        ), '') \
                      FROM information_schema.columns c \
                      WHERE c.table_schema = {} AND c.table_name = {} \
                      ORDER BY c.ordinal_position",
@@ -817,6 +851,9 @@ impl Engine {
                                 row.get(4).and_then(|v| v.as_deref()),
                                 Some("t") | Some("true") | Some("1")
                             ),
+                            comment: row.get(5).and_then(|v| v.clone()).unwrap_or_default(),
+                            extra: String::new(),
+                            collation: String::new(),
                         })
                     })
                     .collect())
@@ -824,7 +861,9 @@ impl Engine {
             Engine::MySql(_) => {
                 let sql = format!(
                     "SELECT column_name, column_type, is_nullable, \
-                        COALESCE(column_default, ''), column_key \
+                        COALESCE(column_default, ''), column_key, \
+                        COALESCE(extra, ''), COALESCE(collation_name, ''), \
+                        COALESCE(column_comment, '') \
                      FROM information_schema.columns \
                      WHERE table_schema = {} AND table_name = {} \
                      ORDER BY ordinal_position",
@@ -843,6 +882,9 @@ impl Engine {
                             nullable: row.get(2).and_then(|v| v.as_deref()) == Some("YES"),
                             default: default.filter(|s| !s.is_empty()),
                             primary_key: row.get(4).and_then(|v| v.as_deref()) == Some("PRI"),
+                            extra: row.get(5).and_then(|v| v.clone()).unwrap_or_default(),
+                            collation: row.get(6).and_then(|v| v.clone()).unwrap_or_default(),
+                            comment: row.get(7).and_then(|v| v.clone()).unwrap_or_default(),
                         })
                     })
                     .collect())
@@ -860,7 +902,12 @@ impl Engine {
                               AND tc.table_schema = c.table_schema \
                               AND tc.table_name = c.table_name \
                               AND kcu.column_name = c.column_name \
-                        ) \
+                        ), COALESCE((\
+                            SELECT dc.comment FROM duckdb_columns() dc \
+                            WHERE dc.schema_name = c.table_schema \
+                              AND dc.table_name = c.table_name \
+                              AND dc.column_name = c.column_name\
+                        ), '') \
                      FROM information_schema.columns c \
                      WHERE c.table_schema = {} AND c.table_name = {} \
                      ORDER BY c.ordinal_position",
@@ -882,6 +929,9 @@ impl Engine {
                                 row.get(4).and_then(|v| v.as_deref()),
                                 Some("t") | Some("true") | Some("1")
                             ),
+                            comment: row.get(5).and_then(|v| v.clone()).unwrap_or_default(),
+                            extra: String::new(),
+                            collation: String::new(),
                         })
                     })
                     .collect())
@@ -901,8 +951,17 @@ impl Engine {
                               AND tc.TABLE_SCHEMA = 'dbo' \
                               AND tc.TABLE_NAME = c.TABLE_NAME \
                               AND kcu.COLUMN_NAME = c.COLUMN_NAME \
-                        ) THEN 1 ELSE 0 END \
+                        ) THEN 1 ELSE 0 END, \
+                        COALESCE(CAST(ep.value AS NVARCHAR(MAX)), '') \
                      FROM {db}.INFORMATION_SCHEMA.COLUMNS c \
+                     LEFT JOIN {db}.sys.schemas s ON s.name = c.TABLE_SCHEMA \
+                     LEFT JOIN {db}.sys.objects o \
+                       ON o.schema_id = s.schema_id AND o.name = c.TABLE_NAME \
+                     LEFT JOIN {db}.sys.columns sc \
+                       ON sc.object_id = o.object_id AND sc.name = c.COLUMN_NAME \
+                     LEFT JOIN {db}.sys.extended_properties ep \
+                       ON ep.class = 1 AND ep.major_id = o.object_id \
+                      AND ep.minor_id = sc.column_id AND ep.name = 'MS_Description' \
                      WHERE c.TABLE_SCHEMA = 'dbo' AND c.TABLE_NAME = {} \
                      ORDER BY c.ORDINAL_POSITION",
                     sql_str(table)
@@ -919,13 +978,17 @@ impl Engine {
                             nullable: row.get(2).and_then(|v| v.as_deref()) == Some("YES"),
                             default: default.filter(|s| !s.is_empty()),
                             primary_key: row.get(4).and_then(|v| v.as_deref()) == Some("1"),
+                            comment: row.get(5).and_then(|v| v.clone()).unwrap_or_default(),
+                            extra: String::new(),
+                            collation: String::new(),
                         })
                     })
                     .collect())
             }
             Engine::ClickHouse(_) => {
                 let sql = format!(
-                    "SELECT name, type, default_expression, is_in_primary_key \
+                    "SELECT name, type, default_expression, is_in_primary_key, \
+                        COALESCE(comment, '') \
                      FROM system.columns WHERE database = {} AND table = {} \
                      ORDER BY position",
                     sql_str(schema),
@@ -953,6 +1016,9 @@ impl Engine {
                             nullable,
                             default: default.filter(|s| !s.is_empty()),
                             primary_key: row.get(3).and_then(|v| v.as_deref()) == Some("1"),
+                            comment: row.get(4).and_then(|v| v.clone()).unwrap_or_default(),
+                            extra: String::new(),
+                            collation: String::new(),
                         })
                     })
                     .collect())
@@ -2193,6 +2259,42 @@ mod index_tests {
         assert_eq!(fk.columns, vec![String::from("pid")]);
         assert_eq!(fk.ref_table, "parent");
         assert_eq!(fk.ref_columns, vec![String::from("id")]);
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::Engine;
+
+    #[test]
+    fn duckdb_reads_table_view_and_column_comments() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE documented(id BIGINT PRIMARY KEY);
+             COMMENT ON TABLE documented IS '表备注';
+             COMMENT ON COLUMN documented.id IS '字段备注';
+             CREATE VIEW documented_view AS SELECT * FROM documented;
+             COMMENT ON VIEW documented_view IS '视图备注';",
+        )
+        .unwrap();
+        let mut engine = Engine::DuckDb(conn);
+        let tables = engine.tables("main").unwrap();
+        let table = tables
+            .iter()
+            .find(|entry| entry.name == "documented")
+            .unwrap();
+        let view = tables
+            .iter()
+            .find(|entry| entry.name == "documented_view")
+            .unwrap();
+        assert_eq!(table.comment, "表备注");
+        assert!(!table.is_view);
+        assert_eq!(view.comment, "视图备注");
+        assert!(view.is_view);
+
+        let columns = engine.columns("main", "documented").unwrap();
+        assert_eq!(columns[0].comment, "字段备注");
+        assert!(columns[0].primary_key);
     }
 }
 
