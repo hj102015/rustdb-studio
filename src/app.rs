@@ -2675,15 +2675,25 @@ impl Studio {
             .and_then(|value| value.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) => {
-                self.status = format!("读取文件失败：{error}");
-                return;
-            }
-        };
-        let text = text.trim_start_matches('\u{feff}');
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        // SQL / JSON 需要整份读进内存，先挡住超大文件；CSV 走流式解析。
+        if extension != "csv" && size > MAX_TEXT_IMPORT {
+            self.status = format!(
+                "文件 {:.1} MB 超过 {} MB 上限，请拆分后再导入",
+                size as f64 / 1024.0 / 1024.0,
+                MAX_TEXT_IMPORT / 1024 / 1024
+            );
+            return;
+        }
         if extension == "sql" {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.status = format!("读取文件失败：{error}");
+                    return;
+                }
+            };
+            let text = text.trim_start_matches('\u{feff}');
             self.new_query_tab(conn_id, text.to_string());
             self.status = format!("已把 {} 打开到查询标签页", path.display());
             return;
@@ -2722,7 +2732,14 @@ impl Studio {
             })
             .unwrap_or_default();
         let (header, data) = if extension == "json" {
-            match json_table(text) {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.status = format!("读取文件失败：{error}");
+                    return;
+                }
+            };
+            match json_table(text.trim_start_matches('\u{feff}')) {
                 Some(pair) => pair,
                 None => {
                     self.status = String::from("JSON 需要是对象数组，例如 [{\"id\": 1}]");
@@ -2730,16 +2747,16 @@ impl Studio {
                 }
             }
         } else {
-            let mut rows = parse_csv(text);
-            if rows.len() < 2 {
-                self.status = String::from("CSV 至少需要表头行和一行数据");
-                return;
+            match read_csv_rows(path) {
+                Ok(pair) => pair,
+                Err(message) => {
+                    self.status = message;
+                    return;
+                }
             }
-            let header = rows.remove(0);
-            (header, rows)
         };
-        if data.len() > 50_000 {
-            self.status = String::from("文件行数超过 50000，请拆分后再导入");
+        if data.is_empty() {
+            self.status = String::from("CSV 至少需要表头行和一行数据");
             return;
         }
         let column_types: Vec<String> = header
@@ -3695,29 +3712,38 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-/// 导出为 JSON 数组，每个对象使用列名做键。
+/// 导出为 JSON 数组，每个对象使用列名做键。逐行写出，避免整表常驻内存。
 fn write_json(path: &std::path::Path, result: &QueryResult) -> Result<(), String> {
     use std::io::Write;
-    let rows: Vec<serde_json::Value> = result
-        .rows
-        .iter()
-        .map(|row| {
-            let mut object = serde_json::Map::new();
-            for (index, column) in result.columns.iter().enumerate() {
-                let value = row
-                    .get(index)
-                    .and_then(|cell| cell.as_deref())
-                    .map(|cell| serde_json::Value::String(cell.to_string()))
-                    .unwrap_or(serde_json::Value::Null);
-                object.insert(column.name.clone(), value);
-            }
-            serde_json::Value::Object(object)
-        })
-        .collect();
-    let text = serde_json::to_string_pretty(&serde_json::Value::Array(rows))
-        .map_err(|e| e.to_string())?;
-    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    writer.write_all(b"[\n").map_err(|e| e.to_string())?;
+    for (index, row) in result.rows.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",\n").map_err(|e| e.to_string())?;
+        }
+        let mut object = serde_json::Map::new();
+        for (column_index, column) in result.columns.iter().enumerate() {
+            let value = row
+                .get(column_index)
+                .and_then(|cell| cell.as_deref())
+                .map(|cell| serde_json::Value::String(cell.to_string()))
+                .unwrap_or(serde_json::Value::Null);
+            object.insert(column.name.clone(), value);
+        }
+        let text = serde_json::to_string(&serde_json::Value::Object(object))
+            .map_err(|e| e.to_string())?;
+        writer.write_all(b"  ").map_err(|e| e.to_string())?;
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    if result.rows.is_empty() {
+        writer.write_all(b"]\n").map_err(|e| e.to_string())?;
+    } else {
+        writer.write_all(b"\n]\n").map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())
 }
 
 /// 导出为 INSERT 语句，方便搬到别的库执行。
@@ -3732,7 +3758,9 @@ fn write_sql(
         .iter()
         .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
         .collect();
-    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut file = std::io::BufWriter::new(
+        std::fs::File::create(path).map_err(|error| error.to_string())?,
+    );
     writeln!(file, "-- 由 RustDB Studio 导出").map_err(|e| e.to_string())?;
     for row in &result.rows {
         let values: Vec<String> = row
@@ -3754,39 +3782,137 @@ fn write_sql(
     file.flush().map_err(|e| e.to_string())
 }
 
-/// 解析 CSV，支持引号、转义引号与字段内换行。
-fn parse_csv(text: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if quoted => {
-                if chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    quoted = false;
-                }
-            }
-            '"' if field.is_empty() => quoted = true,
-            ',' if !quoted => row.push(std::mem::take(&mut field)),
-            '\r' if !quoted => {}
-            '\n' if !quoted => {
-                row.push(std::mem::take(&mut field));
-                rows.push(std::mem::take(&mut row));
-            }
-            _ => field.push(ch),
+/// SQL / JSON 导入需要整份读入内存，超过这个大小直接拒绝，避免 OOM。
+const MAX_TEXT_IMPORT: u64 = 64 * 1024 * 1024;
+/// 单次导入的最大数据行数。
+const MAX_IMPORT_ROWS: usize = 50_000;
+
+/// 边读边解析的 CSV 读取器，支持引号、转义引号与字段内换行。
+///
+/// 内部按 64KB 块读取，未解析完的字节留在缓冲区里，跨块的状态也保留，
+/// 因此不会把整份文件读进内存。
+struct CsvReader<R: std::io::Read> {
+    reader: R,
+    buffer: Vec<u8>,
+    offset: usize,
+    row: Vec<String>,
+    field: Vec<u8>,
+    quoted: bool,
+    after_quote: bool,
+    started: bool,
+}
+
+impl<R: std::io::Read> CsvReader<R> {
+    fn new(reader: R) -> CsvReader<R> {
+        CsvReader {
+            reader,
+            buffer: Vec::new(),
+            offset: 0,
+            row: Vec::new(),
+            field: Vec::new(),
+            quoted: false,
+            after_quote: false,
+            started: false,
         }
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+
+    fn next_row(&mut self) -> std::io::Result<Option<Vec<String>>> {
+        loop {
+            if self.offset >= self.buffer.len() {
+                let mut chunk = [0u8; 64 * 1024];
+                let read = self.reader.read(&mut chunk)?;
+                if read == 0 {
+                    if !self.started {
+                        return Ok(None);
+                    }
+                    self.finish_field();
+                    self.started = false;
+                    return Ok(Some(std::mem::take(&mut self.row)));
+                }
+                self.buffer.clear();
+                self.buffer.extend_from_slice(&chunk[..read]);
+                self.offset = 0;
+            }
+            let byte = self.buffer[self.offset];
+            self.offset += 1;
+            self.started = true;
+            if self.quoted && self.after_quote {
+                if byte == b'"' {
+                    // "" 表示一个字面引号
+                    self.field.push(b'"');
+                    self.after_quote = false;
+                    continue;
+                }
+                // 引号结束，当前字节回到普通状态处理（例如逗号或换行）
+                self.quoted = false;
+                self.after_quote = false;
+            } else if self.quoted {
+                if byte == b'"' {
+                    self.after_quote = true;
+                } else {
+                    self.field.push(byte);
+                }
+                continue;
+            }
+            match byte {
+                b'"' if self.field.is_empty() => self.quoted = true,
+                b',' => self.finish_field(),
+                b'\r' => {}
+                b'\n' => {
+                    self.finish_field();
+                    self.started = false;
+                    return Ok(Some(std::mem::take(&mut self.row)));
+                }
+                other => self.field.push(other),
+            }
+        }
     }
-    rows.retain(|line| !(line.len() == 1 && line[0].trim().is_empty()));
-    rows
+
+    fn finish_field(&mut self) {
+        let field = std::mem::take(&mut self.field);
+        self.row
+            .push(String::from_utf8_lossy(&field).into_owned());
+    }
+}
+
+/// 流式读取 CSV 文件，只保留表头和数据行，不再把整份文本读进内存。
+fn read_csv_rows(
+    path: &std::path::Path,
+) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("读取文件失败：{error}"))?;
+    // 跳过 UTF-8 BOM
+    let mut head = [0u8; 3];
+    let read = file.read(&mut head).map_err(|error| error.to_string())?;
+    if !(read == 3 && head == [0xEF, 0xBB, 0xBF]) {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+    }
+    let mut reader = CsvReader::new(std::io::BufReader::new(file));
+    let mut header: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    while let Some(row) = reader
+        .next_row()
+        .map_err(|error| format!("读取文件失败：{error}"))?
+    {
+        if row.iter().all(|cell| cell.trim().is_empty()) {
+            continue;
+        }
+        if header.is_none() {
+            header = Some(row);
+            continue;
+        }
+        rows.push(row);
+        if rows.len() > MAX_IMPORT_ROWS {
+            return Err(format!("数据行超过 {MAX_IMPORT_ROWS} 行，请拆分后再导入"));
+        }
+    }
+    let header = header.ok_or_else(|| String::from("CSV 至少需要表头行和一行数据"))?;
+    if rows.is_empty() {
+        return Err(String::from("CSV 至少需要表头行和一行数据"));
+    }
+    Ok((header, rows))
 }
 
 /// 把 JSON 对象数组转成表头 + 数据行。
@@ -3830,3 +3956,106 @@ fn json_cell_text(value: &serde_json::Value) -> Option<String> {
         other => Some(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod csv_tests {
+    use super::CsvReader;
+
+    fn rows(text: &str) -> Vec<Vec<String>> {
+        let mut reader = CsvReader::new(std::io::Cursor::new(text.as_bytes().to_vec()));
+        let mut rows = Vec::new();
+        while let Some(row) = reader.next_row().unwrap() {
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn plain_rows() {
+        assert_eq!(rows("a,b\n1,2\n"), vec![vec!["a", "b"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn quoted_fields() {
+        assert_eq!(
+            rows("a,b\n\"x,y\",\"he said \"\"hi\"\"\"\n"),
+            vec![vec!["a", "b"], vec!["x,y", "he said \"hi\""]]
+        );
+    }
+
+    #[test]
+    fn newline_inside_field() {
+        assert_eq!(
+            rows("a,b\n\"line1\nline2\",z\n"),
+            vec![vec!["a", "b"], vec!["line1\nline2", "z"]]
+        );
+    }
+
+    #[test]
+    fn crlf_and_no_trailing_newline() {
+        assert_eq!(rows("a,b\r\n1,2"), vec![vec!["a", "b"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn field_across_chunk_boundary() {
+        let long = "x".repeat(70_000);
+        let text = format!("a,b\n\"{long}\",2\n");
+        let parsed = rows(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1][0].len(), 70_000);
+        assert_eq!(parsed[1][1], "2");
+    }
+
+    #[test]
+    fn json_export_is_valid() {
+        use crate::model::{QueryResult, ResultColumn};
+        let result = QueryResult {
+            columns: vec![
+                ResultColumn {
+                    name: String::from("id"),
+                },
+                ResultColumn {
+                    name: String::from("name"),
+                },
+            ],
+            rows: vec![
+                vec![Some(String::from("1")), None],
+                vec![Some(String::from("2")), Some(String::from("张三"))],
+            ],
+            affected_rows: None,
+            elapsed_ms: 0,
+            truncated: false,
+            notice: None,
+        };
+        let path = std::env::temp_dir().join("rustdb_json_export_test.json");
+        super::write_json(&path, &result).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value[0]["id"], "1");
+        assert!(value[0]["name"].is_null());
+        assert_eq!(value[1]["name"], "张三");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn json_export_empty_rows() {
+        use crate::model::{QueryResult, ResultColumn};
+        let result = QueryResult {
+            columns: vec![ResultColumn {
+                name: String::from("id"),
+            }],
+            rows: Vec::new(),
+            affected_rows: None,
+            elapsed_ms: 0,
+            truncated: false,
+            notice: None,
+        };
+        let path = std::env::temp_dir().join("rustdb_json_export_empty.json");
+        super::write_json(&path, &result).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value.as_array().map(Vec::len), Some(0));
+        std::fs::remove_file(&path).ok();
+    }
+}
+
