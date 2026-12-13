@@ -982,3 +982,31 @@ pub struct SessionTab {
     #[serde(default)]
     pub filter: String,
 }
+
+#[cfg(test)]
+mod config_tests {
+    use super::{ConnectionConfig, SslMode};
+
+    #[test]
+    fn old_config_without_new_fields_still_loads() {
+        let json = r#"{
+            "id": 1,
+            "name": "旧连接",
+            "kind": "Sqlite",
+            "host": "127.0.0.1",
+            "port": 0,
+            "user": "",
+            "password": "",
+            "database": "/tmp/old.db",
+            "save_password": true,
+            "group": null,
+            "read_only": false,
+            "timeout_secs": 0
+        }"#;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.ssl_mode, SslMode::Default);
+        assert_eq!(cfg.connect_timeout_secs, 0);
+        assert!(cfg.socket.is_empty());
+        assert!(!cfg.keyring);
+    }
+}
