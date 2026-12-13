@@ -37,6 +37,8 @@ pub struct ConnState {
     pub loading_tables: HashSet<String>,
     pub columns: HashMap<(String, String), Vec<ColumnInfo>>,
     pub loading_columns: HashSet<(String, String)>,
+    /// 当前连接是否处于显式事务中。
+    pub in_transaction: bool,
     pub worker: Option<Worker>,
 }
 
@@ -53,6 +55,7 @@ impl ConnState {
             loading_tables: HashSet::new(),
             columns: HashMap::new(),
             loading_columns: HashSet::new(),
+            in_transaction: false,
             worker: None,
         }
     }
@@ -144,6 +147,12 @@ pub struct Studio {
     pub rename: Option<RenameTable>,
     /// 索引与外键对话框。
     pub index_dialog: Option<IndexDialog>,
+    /// 新建 / 编辑视图的对话框。
+    pub view_draft: Option<ViewDraft>,
+    /// 等待视图定义返回的连接、架构与视图名。
+    pending_view: Option<(u64, String, String)>,
+    /// 结构脚本预览。
+    pub schema_script: Option<SchemaScriptView>,
     /// 结果集行详情对话框。
     pub row_detail: Option<RowDetail>,
     /// 新建 / 重命名目录的对话框。
@@ -286,6 +295,9 @@ impl Studio {
             column_editor: None,
             rename: None,
             index_dialog: None,
+            view_draft: None,
+            pending_view: None,
+            schema_script: None,
             row_detail: None,
             group_edit: None,
             ddl: None,
@@ -490,6 +502,7 @@ impl Studio {
             return;
         }
         conn.clear_metadata();
+        conn.in_transaction = false;
         conn.status = ConnStatus::Connecting;
         conn.info.clear();
         let mut cfg = conn.cfg.clone();
@@ -509,6 +522,7 @@ impl Studio {
             name = conn.cfg.name.clone();
             conn.worker = None;
             conn.status = ConnStatus::Disconnected;
+            conn.in_transaction = false;
             conn.info.clear();
             conn.clear_metadata();
         }
@@ -1118,6 +1132,7 @@ impl Studio {
                     name = conn.cfg.name.clone();
                     conn.status = ConnStatus::Error(message.clone());
                     conn.worker = None;
+                    conn.in_transaction = false;
                     conn.clear_metadata();
                 }
                 self.status = format!("连接「{name}」失败：{message}");
@@ -1355,6 +1370,55 @@ impl Studio {
                 }
             }
             Event::Rows { id, result } => self.apply_copy_rows(id, result),
+            Event::Transaction {
+                action,
+                ok,
+                message,
+            } => {
+                if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id)
+                    && ok
+                {
+                    conn.in_transaction = action == TxAction::Begin;
+                }
+                self.status = message;
+                if ok && action != TxAction::Begin {
+                    // 提交或回滚后数据可能已经变化，刷新这张连接的表格页。
+                    let targets: Vec<u64> = self
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.kind == TabKind::Table && tab.conn == Some(id))
+                        .map(|tab| tab.id)
+                        .collect();
+                    for tab in targets {
+                        self.run_tab(tab);
+                    }
+                }
+            }
+            Event::ViewSql { schema, view, sql } => {
+                if let Some((conn, pending_schema, pending_view)) = self.pending_view.clone()
+                    && pending_schema == schema
+                    && pending_view == view
+                {
+                    self.pending_view = None;
+                    self.view_draft = Some(ViewDraft {
+                        conn,
+                        schema,
+                        original: Some(view.clone()),
+                        name: view,
+                        sql,
+                        error: None,
+                    });
+                    self.pending_dialog = Some("view-editor");
+                }
+            }
+            Event::SchemaScript { schema, sql } => {
+                self.schema_script = Some(SchemaScriptView {
+                    schema: schema.clone(),
+                    sql,
+                });
+                self.pending_dialog = Some("schema-script");
+                self.status = format!("已生成「{schema}」的结构脚本");
+            }
         }
     }
 
@@ -2505,6 +2569,186 @@ impl Studio {
         match drop_index_sql(kind, &schema, &table, &name) {
             Ok(sql) => self.run_ddl(conn_id, sql, Some(schema), Some(table)),
             Err(message) => self.status = message,
+        }
+    }
+
+    /// 在指定连接上开始、提交或回滚事务。
+    fn run_transaction(&mut self, conn_id: u64, action: TxAction) {
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        if !supports_transactions(kind) {
+            self.status = String::from("ClickHouse 不支持事务");
+            return;
+        }
+        if self.conn_read_only(Some(conn_id)) {
+            self.status = String::from("该连接是只读连接，不能开启事务");
+            return;
+        }
+        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+            return;
+        };
+        if !conn.status.is_ready() {
+            self.status = String::from("连接尚未就绪");
+            return;
+        }
+        conn.send(Request::Transaction { action });
+        self.status = match action {
+            TxAction::Begin => String::from("正在开启事务…"),
+            TxAction::Commit => String::from("正在提交事务…"),
+            TxAction::Rollback => String::from("正在回滚事务…"),
+        };
+    }
+
+    /// 读取视图定义，读到后打开编辑对话框。
+    fn open_view_editor(&mut self, conn_id: u64, schema: String, view: String) {
+        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+            return;
+        };
+        if !conn.status.is_ready() {
+            self.status = String::from("连接尚未就绪");
+            return;
+        }
+        conn.send(Request::ViewSql {
+            schema: schema.clone(),
+            view: view.clone(),
+        });
+        self.pending_view = Some((conn_id, schema, view));
+        self.status = String::from("正在读取视图定义…");
+    }
+
+    fn save_view(&mut self) {
+        let Some(draft) = self.view_draft.clone() else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == draft.conn)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        match view_statements(
+            kind,
+            &draft.schema,
+            &draft.name,
+            draft.original.as_deref(),
+            &draft.sql,
+        ) {
+            Ok(statements) => {
+                let name = draft.name.trim().to_string();
+                self.view_draft = None;
+                self.run_ddl_batch(draft.conn, statements, Some(draft.schema), Some(name));
+            }
+            Err(message) => {
+                if let Some(draft) = self.view_draft.as_mut() {
+                    draft.error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn drop_view(&mut self, conn_id: u64, schema: String, view: String) {
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        match drop_view_sql(kind, &schema, &view) {
+            Ok(sql) => self.run_ddl(conn_id, sql, Some(schema), Some(view)),
+            Err(message) => self.status = message,
+        }
+    }
+
+    /// 按对话框里的信息创建外键。
+    fn create_foreign_key(&mut self) {
+        let Some(dialog) = self.index_dialog.clone() else {
+            return;
+        };
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == dialog.conn)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        let columns = split_names(&dialog.fk_columns);
+        let ref_columns = split_names(&dialog.fk_ref_columns);
+        match create_foreign_key_sql(
+            kind,
+            &dialog.schema,
+            &dialog.table,
+            dialog.fk_name.trim(),
+            &columns,
+            dialog.fk_ref_table.trim(),
+            &ref_columns,
+        ) {
+            Ok(sql) => {
+                if let Some(dialog) = self.index_dialog.as_mut() {
+                    dialog.error = None;
+                    dialog.fk_name.clear();
+                    dialog.fk_columns.clear();
+                    dialog.fk_ref_table.clear();
+                    dialog.fk_ref_columns.clear();
+                }
+                self.run_ddl(dialog.conn, sql, Some(dialog.schema), Some(dialog.table));
+            }
+            Err(message) => {
+                if let Some(dialog) = self.index_dialog.as_mut() {
+                    dialog.error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn drop_foreign_key(&mut self, conn_id: u64, schema: String, table: String, name: String) {
+        let Some(kind) = self
+            .connections
+            .iter()
+            .find(|c| c.cfg.id == conn_id)
+            .map(|c| c.cfg.kind)
+        else {
+            return;
+        };
+        match drop_foreign_key_sql(kind, &schema, &table, &name) {
+            Ok(sql) => self.run_ddl(conn_id, sql, Some(schema), Some(table)),
+            Err(message) => self.status = message,
+        }
+    }
+
+    /// 请求生成整个架构的结构脚本。
+    fn export_schema_script(&mut self, conn_id: u64, schema: String) {
+        let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == conn_id) else {
+            return;
+        };
+        if !conn.status.is_ready() {
+            self.status = String::from("连接尚未就绪");
+            return;
+        }
+        conn.send(Request::SchemaScript {
+            schema: schema.clone(),
+        });
+        self.status = format!("正在生成「{schema}」的结构脚本…");
+    }
+
+    /// 把结构脚本写到用户选择的文件。
+    pub fn save_schema_script(&mut self, path: &std::path::Path) {
+        let Some(view) = self.schema_script.as_ref() else {
+            return;
+        };
+        match std::fs::write(path, &view.sql) {
+            Ok(()) => self.status = format!("结构脚本已保存到 {}", path.display()),
+            Err(error) => self.status = format!("保存失败：{error}"),
         }
     }
 
@@ -3866,9 +4110,20 @@ impl Studio {
             }
             Action::SaveRenameTable => self.save_rename_table(),
             Action::ShowDdl(conn, schema, table) => {
+                let view = self
+                    .connections
+                    .iter()
+                    .find(|c| c.cfg.id == conn)
+                    .and_then(|c| c.tables.get(&schema))
+                    .and_then(|tables| tables.iter().find(|entry| entry.name == table))
+                    .is_some_and(|entry| entry.is_view);
                 if let Some(state) = self.connections.iter_mut().find(|c| c.cfg.id == conn) {
                     if state.status.is_ready() {
-                        state.send(Request::Ddl { schema, table });
+                        state.send(Request::Ddl {
+                            schema,
+                            table,
+                            view,
+                        });
                         self.status = String::from("正在读取建表语句…");
                     } else {
                         self.status = String::from("连接尚未就绪");
@@ -3886,6 +4141,10 @@ impl Studio {
                     name: String::new(),
                     columns: String::new(),
                     unique: false,
+                    fk_name: String::new(),
+                    fk_columns: String::new(),
+                    fk_ref_table: String::new(),
+                    fk_ref_columns: String::new(),
                     error: None,
                 });
                 self.load_indexes(conn, schema, table);
@@ -3909,6 +4168,35 @@ impl Studio {
                     name,
                 });
             }
+            Action::CreateForeignKey => self.create_foreign_key(),
+            Action::AskDropForeignKey(conn, schema, table, name) => {
+                self.confirm = Some(Confirm::DropForeignKey {
+                    conn,
+                    schema,
+                    table,
+                    name,
+                });
+            }
+            Action::BeginTransaction(conn) => self.run_transaction(conn, TxAction::Begin),
+            Action::CommitTransaction(conn) => self.run_transaction(conn, TxAction::Commit),
+            Action::RollbackTransaction(conn) => self.run_transaction(conn, TxAction::Rollback),
+            Action::NewView(conn, schema) => {
+                self.view_draft = Some(ViewDraft {
+                    conn,
+                    schema,
+                    original: None,
+                    name: String::new(),
+                    sql: String::new(),
+                    error: None,
+                });
+                ui.open_dialog("view-editor");
+            }
+            Action::OpenViewEditor(conn, schema, view) => self.open_view_editor(conn, schema, view),
+            Action::SaveView => self.save_view(),
+            Action::AskDropView(conn, schema, view) => {
+                self.confirm = Some(Confirm::DropView { conn, schema, view });
+            }
+            Action::ExportSchemaScript(conn, schema) => self.export_schema_script(conn, schema),
         }
     }
 
@@ -3939,6 +4227,17 @@ impl Studio {
                 table,
                 name,
             } => self.drop_index(conn, schema, table, name),
+            Confirm::DropForeignKey {
+                conn,
+                schema,
+                table,
+                name,
+            } => self.drop_foreign_key(conn, schema, table, name),
+            Confirm::DropView {
+                conn,
+                schema,
+                view,
+            } => self.drop_view(conn, schema, view),
             Confirm::DeleteRows(tab) => self.delete_rows(tab),
             Confirm::DropDatabase { conn, database } => self.drop_database(conn, database),
         }
@@ -4396,6 +4695,151 @@ fn where_clause(kind: DbKind, identity: &[(String, String, Option<String>)]) -> 
 /// 数据库是否支持原生表和字段备注。
 pub fn supports_comments(kind: DbKind) -> bool {
     kind.driver() != DbDriver::Sqlite
+}
+
+/// 数据库是否支持显式事务。
+pub fn supports_transactions(kind: DbKind) -> bool {
+    kind.driver() != DbDriver::ClickHouse
+}
+
+/// 数据库是否支持通过 ALTER TABLE 增删外键。
+pub fn supports_foreign_keys(kind: DbKind) -> bool {
+    matches!(
+        kind.driver(),
+        DbDriver::MySql | DbDriver::Postgres | DbDriver::SqlServer
+    )
+}
+
+/// 逗号分隔的名称列表。
+fn split_names(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// 生成新建或修改视图的语句。
+pub fn view_statements(
+    kind: DbKind,
+    schema: &str,
+    name: &str,
+    original: Option<&str>,
+    select: &str,
+) -> Result<Vec<String>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("请填写视图名称"));
+    }
+    let select = select.trim().trim_end_matches(';').trim();
+    if select.is_empty() {
+        return Err(String::from("请填写视图的 SELECT 定义"));
+    }
+    let object = db::object_name(kind, schema, name);
+    let mut statements = Vec::new();
+    match original.map(str::trim).filter(|old| !old.is_empty()) {
+        // 视图改名时先删掉旧的，再按新名字建。
+        Some(old) if old != name => {
+            statements.push(format!(
+                "DROP VIEW {}",
+                db::object_name(kind, schema, old)
+            ));
+            statements.push(format!("CREATE VIEW {object} AS\n{select}"));
+        }
+        Some(_) => match kind.driver() {
+            // SQLite 不能在原视图上直接替换定义。
+            DbDriver::Sqlite => {
+                statements.push(format!("DROP VIEW IF EXISTS {object}"));
+                statements.push(format!("CREATE VIEW {object} AS\n{select}"));
+            }
+            DbDriver::SqlServer => {
+                statements.push(format!("CREATE OR ALTER VIEW {object} AS\n{select}"));
+            }
+            _ => statements.push(format!("CREATE OR REPLACE VIEW {object} AS\n{select}")),
+        },
+        None => statements.push(format!("CREATE VIEW {object} AS\n{select}")),
+    }
+    Ok(statements)
+}
+
+/// 删除视图。
+pub fn drop_view_sql(kind: DbKind, schema: &str, view: &str) -> Result<String, String> {
+    let view = view.trim();
+    if view.is_empty() {
+        return Err(String::from("视图名称为空"));
+    }
+    Ok(format!("DROP VIEW {}", db::object_name(kind, schema, view)))
+}
+
+/// 生成创建外键的语句。
+pub fn create_foreign_key_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    name: &str,
+    columns: &[String],
+    ref_table: &str,
+    ref_columns: &[String],
+) -> Result<String, String> {
+    if !supports_foreign_keys(kind) {
+        return Err(String::from(
+            "SQLite / DuckDB / ClickHouse 不支持用 ALTER TABLE 新增外键",
+        ));
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("请填写外键名称"));
+    }
+    let ref_table = ref_table.trim();
+    if ref_table.is_empty() {
+        return Err(String::from("请填写引用的表"));
+    }
+    if columns.is_empty() || ref_columns.is_empty() {
+        return Err(String::from("请填写本表列与引用列，多个列用逗号分隔"));
+    }
+    if columns.len() != ref_columns.len() {
+        return Err(String::from("本表列与引用列的数量必须一致"));
+    }
+    let quoted_columns = columns
+        .iter()
+        .map(|column| db::quote_ident(kind, column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted_refs = ref_columns
+        .iter()
+        .map(|column| db::quote_ident(kind, column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({quoted_columns}) \
+         REFERENCES {} ({quoted_refs})",
+        db::object_name(kind, schema, table),
+        db::quote_ident(kind, name),
+        db::object_name(kind, schema, ref_table)
+    ))
+}
+
+/// 生成删除外键的语句。
+pub fn drop_foreign_key_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<String, String> {
+    if !supports_foreign_keys(kind) {
+        return Err(String::from(
+            "SQLite / DuckDB / ClickHouse 不支持删除外键约束",
+        ));
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(String::from("外键名称为空"));
+    }
+    let object = db::object_name(kind, schema, table);
+    let quoted = db::quote_ident(kind, name);
+    Ok(match kind.driver() {
+        DbDriver::MySql => format!("ALTER TABLE {object} DROP FOREIGN KEY {quoted}"),
+        _ => format!("ALTER TABLE {object} DROP CONSTRAINT {quoted}"),
+    })
 }
 
 fn inline_comments(kind: DbKind) -> bool {
@@ -5296,6 +5740,102 @@ mod designer_tests {
             .unwrap();
         assert!(remaining.is_empty());
         assert!(remaining_column.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod extra_ddl_tests {
+    use super::{
+        create_foreign_key_sql, drop_foreign_key_sql, drop_view_sql, supports_transactions,
+        view_statements,
+    };
+    use crate::model::DbKind;
+
+    #[test]
+    fn view_statements_follow_dialect() {
+        let create =
+            view_statements(DbKind::Postgres, "public", "v_top", None, "SELECT * FROM t;")
+                .unwrap();
+        assert_eq!(
+            create,
+            vec![String::from("CREATE VIEW \"public\".\"v_top\" AS\nSELECT * FROM t")]
+        );
+
+        let replace =
+            view_statements(DbKind::MySql, "app", "v_top", Some("v_top"), "SELECT 1").unwrap();
+        assert_eq!(
+            replace,
+            vec![String::from(
+                "CREATE OR REPLACE VIEW `app`.`v_top` AS\nSELECT 1"
+            )]
+        );
+
+        let sqlite =
+            view_statements(DbKind::Sqlite, "main", "v_top", Some("v_top"), "SELECT 1").unwrap();
+        assert_eq!(sqlite.len(), 2);
+        assert_eq!(sqlite[0], "DROP VIEW IF EXISTS \"v_top\"");
+        assert!(sqlite[1].starts_with("CREATE VIEW \"v_top\" AS"));
+
+        let renamed =
+            view_statements(DbKind::Postgres, "public", "v_new", Some("v_old"), "SELECT 1")
+                .unwrap();
+        assert_eq!(renamed[0], "DROP VIEW \"public\".\"v_old\"");
+        assert!(renamed[1].starts_with("CREATE VIEW \"public\".\"v_new\""));
+
+        assert!(view_statements(DbKind::Postgres, "public", "v", None, "  ").is_err());
+        assert!(view_statements(DbKind::Postgres, "public", "  ", None, "SELECT 1").is_err());
+    }
+
+    #[test]
+    fn drop_view_uses_qualified_name() {
+        assert_eq!(
+            drop_view_sql(DbKind::SqlServer, "app", "v_top").unwrap(),
+            "DROP VIEW [app].dbo.[v_top]"
+        );
+    }
+
+    #[test]
+    fn foreign_key_sql_matches_dialect_and_rejects_unsupported() {
+        let columns = vec![String::from("pid")];
+        let refs = vec![String::from("id")];
+        let mysql = create_foreign_key_sql(
+            DbKind::MySql,
+            "app",
+            "child",
+            "fk_child",
+            &columns,
+            "parent",
+            &refs,
+        )
+        .unwrap();
+        assert_eq!(
+            mysql,
+            "ALTER TABLE `app`.`child` ADD CONSTRAINT `fk_child` \
+             FOREIGN KEY (`pid`) REFERENCES `app`.`parent` (`id`)"
+        );
+        assert_eq!(
+            drop_foreign_key_sql(DbKind::MySql, "app", "child", "fk_child").unwrap(),
+            "ALTER TABLE `app`.`child` DROP FOREIGN KEY `fk_child`"
+        );
+        assert_eq!(
+            drop_foreign_key_sql(DbKind::Postgres, "public", "child", "fk_child").unwrap(),
+            "ALTER TABLE \"public\".\"child\" DROP CONSTRAINT \"fk_child\""
+        );
+        assert!(
+            create_foreign_key_sql(
+                DbKind::Sqlite,
+                "main",
+                "child",
+                "fk_child",
+                &columns,
+                "parent",
+                &refs
+            )
+            .is_err()
+        );
+        assert!(drop_foreign_key_sql(DbKind::DuckDb, "main", "child", "fk_child").is_err());
+        assert!(!supports_transactions(DbKind::ClickHouse));
+        assert!(supports_transactions(DbKind::Sqlite));
     }
 }
 

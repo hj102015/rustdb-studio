@@ -11,7 +11,7 @@ use cpui::Waker;
 
 use crate::model::{
     ColumnInfo, ConnectionConfig, DbDriver, DbKind, ForeignKeyInfo, IndexInfo, QueryResult,
-    ResultColumn, SslMode, TableEntry,
+    ResultColumn, SslMode, TableEntry, TxAction,
 };
 
 /// 后台线程收到的请求。
@@ -49,6 +49,8 @@ pub enum Request {
     Ddl {
         schema: String,
         table: String,
+        /// 对象是视图时按视图定义生成语句。
+        view: bool,
     },
     /// 统计表数据行数，结果回到对应标签页。
     Count {
@@ -67,6 +69,19 @@ pub enum Request {
     },
     /// 读取数据库运行状态。
     ServerInfo,
+    /// 开始、提交或回滚事务。
+    Transaction {
+        action: TxAction,
+    },
+    /// 读取视图的 SELECT 定义。
+    ViewSql {
+        schema: String,
+        view: String,
+    },
+    /// 生成整个架构的结构脚本。
+    SchemaScript {
+        schema: String,
+    },
 }
 
 /// 后台线程返回的事件。
@@ -135,6 +150,23 @@ pub enum Event {
     Rows {
         id: u64,
         result: QueryResult,
+    },
+    /// 事务操作的结果。
+    Transaction {
+        action: TxAction,
+        ok: bool,
+        message: String,
+    },
+    /// 视图的 SELECT 定义。
+    ViewSql {
+        schema: String,
+        view: String,
+        sql: String,
+    },
+    /// 整个架构的结构脚本。
+    SchemaScript {
+        schema: String,
+        sql: String,
     },
     Notice {
         message: String,
@@ -300,7 +332,11 @@ impl Worker {
                             message,
                         }),
                     },
-                    Request::Ddl { schema, table } => match engine.ddl(&schema, &table) {
+                    Request::Ddl {
+                        schema,
+                        table,
+                        view,
+                    } => match engine.ddl(&schema, &table, view) {
                         Ok(sql) => Some(Event::Ddl { schema, table, sql }),
                         Err(message) => Some(Event::Notice { message }),
                     },
@@ -355,6 +391,28 @@ impl Worker {
                     }
                     Request::FetchRows { id, sql } => match engine.query(&sql, 500_000) {
                         Ok(result) => Some(Event::Rows { id, result }),
+                        Err(message) => Some(Event::Notice { message }),
+                    },
+                    Request::Transaction { action } => match engine.transaction(action) {
+                        Ok(()) => Some(Event::Transaction {
+                            action,
+                            ok: true,
+                            message: transaction_message(action).to_string(),
+                        }),
+                        Err(message) => Some(Event::Transaction {
+                            action,
+                            ok: false,
+                            message,
+                        }),
+                    },
+                    Request::ViewSql { schema, view } => {
+                        match engine.view_sql(&schema, &view) {
+                            Ok(sql) => Some(Event::ViewSql { schema, view, sql }),
+                            Err(message) => Some(Event::Notice { message }),
+                        }
+                    }
+                    Request::SchemaScript { schema } => match engine.schema_script(&schema) {
+                        Ok(sql) => Some(Event::SchemaScript { schema, sql }),
                         Err(message) => Some(Event::Notice { message }),
                     },
                 };
@@ -512,6 +570,18 @@ impl Engine {
         }
     }
 
+    /// 具体数据库类型的代表值，只用于生成 SQL 时的标识符引用。
+    fn db_kind(&self) -> DbKind {
+        match self.driver() {
+            DbDriver::Sqlite => DbKind::Sqlite,
+            DbDriver::DuckDb => DbKind::DuckDb,
+            DbDriver::Postgres => DbKind::Postgres,
+            DbDriver::MySql => DbKind::MySql,
+            DbDriver::SqlServer => DbKind::SqlServer,
+            DbDriver::ClickHouse => DbKind::ClickHouse,
+        }
+    }
+
     /// 拿到当前连接的中断入口，供界面线程取消长查询。
     fn cancel_handle(&self) -> CancelHandle {
         match self {
@@ -589,8 +659,14 @@ impl Engine {
             .collect())
     }
 
-    /// 对象的建表语句。PostgreSQL 没有直接命令，按列信息拼一份。
-    fn ddl(&mut self, schema: &str, table: &str) -> Result<String, String> {
+    /// 读取对象的建表语句。PostgreSQL 没有直接命令，按列信息拼一份。
+    fn ddl(&mut self, schema: &str, table: &str, view: bool) -> Result<String, String> {
+        if view {
+            // 视图的定义在各方言里形式不同，统一还原成 CREATE VIEW ... AS SELECT。
+            let select = self.view_sql(schema, table)?;
+            let object = object_name(self.db_kind(), schema, table);
+            return Ok(format!("CREATE VIEW {object} AS\n{select};"));
+        }
         match self.driver() {
             DbDriver::Sqlite => {
                 let sql = format!(
@@ -1317,6 +1393,130 @@ impl Engine {
             Engine::SqlServer(engine) => engine.query(sql, max_rows),
             Engine::ClickHouse(engine) => engine.query(sql, max_rows),
         }
+    }
+
+    /// 开始、提交或回滚事务。后续请求走同一条连接，天然在事务内执行。
+    fn transaction(&mut self, action: TxAction) -> Result<(), String> {
+        let sql = match self.driver() {
+            DbDriver::ClickHouse => {
+                return Err(String::from(
+                    "ClickHouse 通过 HTTP 接口访问，每条语句独立执行，不支持事务",
+                ));
+            }
+            DbDriver::MySql => match action {
+                TxAction::Begin => "START TRANSACTION",
+                TxAction::Commit => "COMMIT",
+                TxAction::Rollback => "ROLLBACK",
+            },
+            DbDriver::SqlServer => match action {
+                TxAction::Begin => "BEGIN TRANSACTION",
+                TxAction::Commit => "COMMIT TRANSACTION",
+                TxAction::Rollback => "ROLLBACK TRANSACTION",
+            },
+            _ => match action {
+                TxAction::Begin => "BEGIN",
+                TxAction::Commit => "COMMIT",
+                TxAction::Rollback => "ROLLBACK",
+            },
+        };
+        self.query(sql, 1).map(|_| ())
+    }
+
+    /// 视图的 SELECT 定义。各方言保存的形式不同，这里统一抽出 SELECT 部分。
+    fn view_sql(&mut self, schema: &str, view: &str) -> Result<String, String> {
+        let definition = match self.driver() {
+            DbDriver::Sqlite => {
+                let result = self.query(
+                    &format!(
+                        "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = {}",
+                        sql_str(view)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+            DbDriver::Postgres => {
+                let object = object_name(DbKind::Postgres, schema, view);
+                let result = self.query(
+                    &format!(
+                        "SELECT pg_get_viewdef(to_regclass({})::oid, true)",
+                        sql_str(&object)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+            DbDriver::MySql => {
+                let result = self.query(
+                    &format!(
+                        "SELECT view_definition FROM information_schema.views \
+                         WHERE table_schema = {} AND table_name = {}",
+                        sql_str(schema),
+                        sql_str(view)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+            DbDriver::DuckDb => {
+                let result = self.query(
+                    &format!(
+                        "SELECT sql FROM duckdb_views() WHERE schema_name = {} AND view_name = {}",
+                        sql_str(schema),
+                        sql_str(view)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+            DbDriver::SqlServer => {
+                let object = object_name(DbKind::SqlServer, schema, view);
+                let result = self.query(
+                    &format!(
+                        "SELECT definition FROM sys.sql_modules \
+                         WHERE object_id = OBJECT_ID({})",
+                        sql_str(&object)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+            DbDriver::ClickHouse => {
+                let result = self.query(
+                    &format!(
+                        "SHOW CREATE TABLE {}",
+                        object_name(DbKind::ClickHouse, schema, view)
+                    ),
+                    1,
+                )?;
+                cell_text(&result)
+            }
+        };
+        if definition.trim().is_empty() {
+            return Err(String::from("没有读到视图定义，可能已被删除"));
+        }
+        Ok(view_select(&definition))
+    }
+
+    /// 整个架构的结构脚本：先表后视图，每段附一行注释。
+    fn schema_script(&mut self, schema: &str) -> Result<String, String> {
+        let tables = self.tables(schema)?;
+        let mut parts = vec![format!(
+            "-- RustDB Studio 结构导出\n-- 架构：{schema}\n-- 对象：{} 个\n",
+            tables.len()
+        )];
+        for want_view in [false, true] {
+            for entry in tables.iter().filter(|entry| entry.is_view == want_view) {
+                let ddl = self.ddl(schema, &entry.name, entry.is_view)?;
+                let ddl = ddl.trim().trim_end_matches(';');
+                if ddl.is_empty() {
+                    continue;
+                }
+                let label = if want_view { "视图" } else { "表" };
+                parts.push(format!("-- {label} {}\n{ddl};\n", entry.name));
+            }
+        }
+        Ok(parts.join("\n"))
     }
 }
 
@@ -2063,6 +2263,37 @@ fn collect_column(result: &QueryResult, index: usize) -> Vec<String> {
         .collect()
 }
 
+/// 结果集第一行第一列的文本。
+fn cell_text(result: &QueryResult) -> String {
+    result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.clone())
+        .unwrap_or_default()
+}
+
+/// 从 `CREATE VIEW ... AS SELECT` 里取出 SELECT 部分。
+fn view_select(definition: &str) -> String {
+    let text = definition.trim().trim_end_matches(';').trim();
+    let upper = text.to_ascii_uppercase();
+    if upper.starts_with("CREATE")
+        && let Some(index) = upper.find(" AS ")
+    {
+        return text[index + 4..].trim().to_string();
+    }
+    text.to_string()
+}
+
+/// 事务操作成功后的提示。
+fn transaction_message(action: TxAction) -> &'static str {
+    match action {
+        TxAction::Begin => "事务已开始，之后的修改需要提交才会生效",
+        TxAction::Commit => "事务已提交",
+        TxAction::Rollback => "事务已回滚",
+    }
+}
+
 /// 数据库返回的布尔文本。不同驱动的写法不完全一致。
 fn truthy(value: Option<&str>) -> bool {
     matches!(
@@ -2295,6 +2526,64 @@ mod comment_tests {
         let columns = engine.columns("main", "documented").unwrap();
         assert_eq!(columns[0].comment, "字段备注");
         assert!(columns[0].primary_key);
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::Engine;
+    use crate::model::TxAction;
+
+    #[test]
+    fn sqlite_transaction_rolls_back_and_commits() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT);")
+            .unwrap();
+        let mut engine = Engine::Sqlite(conn);
+        engine.transaction(TxAction::Begin).unwrap();
+        engine
+            .query("INSERT INTO t(value) VALUES ('a')", 1)
+            .unwrap();
+        engine.transaction(TxAction::Rollback).unwrap();
+        let count = engine.query("SELECT COUNT(*) FROM t", 1).unwrap();
+        assert_eq!(count.rows[0][0].as_deref(), Some("0"));
+
+        engine.transaction(TxAction::Begin).unwrap();
+        engine
+            .query("INSERT INTO t(value) VALUES ('b')", 1)
+            .unwrap();
+        engine.transaction(TxAction::Commit).unwrap();
+        let count = engine.query("SELECT COUNT(*) FROM t", 1).unwrap();
+        assert_eq!(count.rows[0][0].as_deref(), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::Engine;
+
+    #[test]
+    fn sqlite_reads_view_select_and_schema_script() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT);
+             CREATE VIEW v_t AS SELECT id, value FROM t;",
+        )
+        .unwrap();
+        let mut engine = Engine::Sqlite(conn);
+        let select = engine.view_sql("main", "v_t").unwrap();
+        assert!(select.to_ascii_uppercase().starts_with("SELECT"));
+        assert!(select.contains("value"));
+
+        let script = engine.schema_script("main").unwrap();
+        assert!(script.contains("CREATE TABLE"));
+        assert!(script.contains("v_t"));
+        assert!(script.contains("-- 视图 v_t"));
+
+        // 视图的建表语句应当还原成 CREATE VIEW ... AS SELECT。
+        let ddl = engine.ddl("main", "v_t", true).unwrap();
+        assert!(ddl.starts_with("CREATE VIEW \"v_t\" AS"));
+        assert!(ddl.contains("SELECT"));
     }
 }
 

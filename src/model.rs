@@ -353,6 +353,14 @@ pub struct ForeignKeyInfo {
     pub ref_columns: Vec<String>,
 }
 
+/// 事务控制操作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxAction {
+    Begin,
+    Commit,
+    Rollback,
+}
+
 /// 索引与外键对话框。
 #[derive(Clone, Debug)]
 pub struct IndexDialog {
@@ -367,6 +375,11 @@ pub struct IndexDialog {
     /// 新建索引的列，逗号分隔。
     pub columns: String,
     pub unique: bool,
+    /// 新建外键的名称、本表列、引用表与引用列。
+    pub fk_name: String,
+    pub fk_columns: String,
+    pub fk_ref_table: String,
+    pub fk_ref_columns: String,
     pub error: Option<String>,
 }
 
@@ -714,6 +727,26 @@ pub struct DdlView {
     pub sql: String,
 }
 
+/// 新建 / 编辑视图的草稿。
+#[derive(Clone, Debug)]
+pub struct ViewDraft {
+    pub conn: u64,
+    pub schema: String,
+    /// 编辑已有视图时为原视图名。
+    pub original: Option<String>,
+    pub name: String,
+    /// 视图的 SELECT 定义。
+    pub sql: String,
+    pub error: Option<String>,
+}
+
+/// 整个架构的结构脚本预览。
+#[derive(Clone, Debug)]
+pub struct SchemaScriptView {
+    pub schema: String,
+    pub sql: String,
+}
+
 /// 行编辑器：编辑已有行或插入新行。
 #[derive(Clone, Debug)]
 pub struct RowEditor {
@@ -779,6 +812,19 @@ pub enum Confirm {
         schema: String,
         table: String,
         name: String,
+    },
+    /// 删除外键。
+    DropForeignKey {
+        conn: u64,
+        schema: String,
+        table: String,
+        name: String,
+    },
+    /// 删除视图。
+    DropView {
+        conn: u64,
+        schema: String,
+        view: String,
     },
     DeleteRows(u64),
     /// 删除数据库（库名按驱动取自连接配置或对象树里的库/schema）。
@@ -924,6 +970,21 @@ pub enum Action {
     CreateIndex,
     /// 删除索引前确认。
     AskDropIndex(u64, String, String, String),
+    /// 按对话框里的信息创建外键。
+    CreateForeignKey,
+    /// 删除外键前确认。
+    AskDropForeignKey(u64, String, String, String),
+    /// 事务控制。
+    BeginTransaction(u64),
+    CommitTransaction(u64),
+    RollbackTransaction(u64),
+    /// 视图管理。
+    NewView(u64, String),
+    OpenViewEditor(u64, String, String),
+    SaveView,
+    AskDropView(u64, String, String),
+    /// 生成并预览整个架构的结构脚本。
+    ExportSchemaScript(u64, String),
     /// 从 CSV / JSON 文件导入数据到当前表。
     ImportTab(u64),
     /// 按指定格式导出当前结果。
