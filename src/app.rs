@@ -155,6 +155,8 @@ pub struct Studio {
     pub history: Vec<HistoryEntry>,
     pub history_open: bool,
     pub export_target: Option<(u64, ExportFormat)>,
+    /// 导出时只包含这些行；为空表示整张结果集。
+    pub export_rows: Option<Vec<usize>>,
     /// 等待选择文件的导入标签页。
     pub import_target: Option<u64>,
     /// 批量执行任务的进度。
@@ -289,6 +291,7 @@ impl Studio {
             history: settings.session.history,
             history_open: false,
             export_target: None,
+            export_rows: None,
             import_target: None,
             transfers: Vec::new(),
             transfer_open: false,
@@ -2911,14 +2914,35 @@ impl Studio {
         };
         let Some(result) = &tab.result else {
             self.export_target = None;
+            self.export_rows = None;
             return;
         };
+        let selected = self.export_rows.take();
+        let filtered = selected.as_ref().map(|rows| QueryResult {
+            columns: result.columns.clone(),
+            rows: rows
+                .iter()
+                .filter_map(|row| result.rows.get(*row).cloned())
+                .collect(),
+            affected_rows: None,
+            elapsed_ms: result.elapsed_ms,
+            truncated: false,
+            notice: None,
+        });
+        let result = filtered.as_ref().unwrap_or(result);
+        let count = result.rows.len();
         let outcome = match format {
             ExportFormat::Csv => write_csv(path, result),
             ExportFormat::Json => write_json(path, result),
             ExportFormat::Sql => write_sql(path, &tab.title, result),
         };
         match outcome {
+            Ok(()) if selected.is_some() => {
+                self.status = format!(
+                    "已导出选中 {count} 行到 {}",
+                    path.display()
+                );
+            }
             Ok(()) => self.status = format!("已导出 {} 到 {}", format.label(), path.display()),
             Err(message) => self.status = format!("导出失败：{message}"),
         }
@@ -3387,6 +3411,28 @@ impl Studio {
                     "export",
                     cpui::FileDialog::save_file()
                         .title(format!("导出为 {}", format.label()))
+                        .file_name(name)
+                        .filter(format.label(), &[format.extension()]),
+                );
+            }
+            Action::ExportRowsAs(id, rows, format) => {
+                let title = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| String::from("result"));
+                let name = format!(
+                    "{}-selected.{}",
+                    sanitize_filename(&title),
+                    format.extension()
+                );
+                self.export_target = Some((id, format));
+                self.export_rows = Some(rows);
+                ui.show_file_dialog(
+                    "export",
+                    cpui::FileDialog::save_file()
+                        .title(format!("导出选中行为 {}", format.label()))
                         .file_name(name)
                         .filter(format.label(), &[format.extension()]),
                 );

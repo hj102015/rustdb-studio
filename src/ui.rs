@@ -29,6 +29,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             app.export_to(&path);
         } else if ui.file_dialog_outcome("export").is_some() {
             app.export_target = None;
+            app.export_rows = None;
         }
     }
 
@@ -2549,6 +2550,22 @@ fn grid(
             if let Some(result) = tab.result.as_ref() {
                 let rows: Vec<usize> = (0..total_rows).collect();
                 actions.push(Action::CopyText(rows_tsv(result, &rows, true)));
+            }
+        }
+        ui.menu_separator();
+        for format in [ExportFormat::Csv, ExportFormat::Json, ExportFormat::Sql] {
+            if ui
+                .menu_item(format_args!(
+                    "导出选中 {} 行为 {}…",
+                    selected_rows.len(),
+                    format.label()
+                ))
+                .icon(IconName::Download)
+                .disabled(selected_rows.is_empty())
+                .clicked()
+            {
+                let rows: Vec<usize> = selected_rows.iter().copied().collect();
+                actions.push(Action::ExportRowsAs(id, rows, format));
             }
         }
         ui.menu_separator();

@@ -908,6 +908,8 @@ pub enum Action {
     ImportTab(u64),
     /// 按指定格式导出当前结果。
     ExportTabAs(u64, ExportFormat),
+    /// 只导出结果集里选中的行。
+    ExportRowsAs(u64, Vec<usize>, ExportFormat),
     /// 打开 / 关闭任务面板。
     ToggleTransfers,
     /// 保存会话后退出。
