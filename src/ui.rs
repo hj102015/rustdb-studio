@@ -3406,7 +3406,7 @@ fn connection_dialog(
             });
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("查询超时").text_sm().muted();
-                ui.container(Style::row().w(96)).children(|ui| {
+                ui.container(Style::row().w(128)).children(|ui| {
                     ui.number_input(&mut dialog.draft.timeout_secs, 0..=3600)
                         .w_fill();
                 });
@@ -3417,7 +3417,7 @@ fn connection_dialog(
             if !dialog.draft.kind.is_file() {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text("连接超时").text_sm().muted();
-                    ui.container(Style::row().w(96)).children(|ui| {
+                    ui.container(Style::row().w(128)).children(|ui| {
                         ui.number_input(&mut dialog.draft.connect_timeout_secs, 0..=600)
                             .w_fill();
                     });
