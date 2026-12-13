@@ -432,6 +432,10 @@ pub struct Tab {
     pub filter: String,
     /// 结果内的查找关键字，只影响显示，不改数据库。
     pub find: String,
+    /// 编辑器内查找替换。
+    pub find_sql: String,
+    pub replace_sql: String,
+    pub find_sql_open: bool,
     /// 满足筛选条件的总行数，未知时为 `None`。
     pub total: Option<usize>,
     /// 表格中选中的行。
@@ -463,6 +467,9 @@ impl Tab {
             limit: 1000,
             filter: String::new(),
             find: String::new(),
+            find_sql: String::new(),
+            replace_sql: String::new(),
+            find_sql_open: false,
             total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,
@@ -491,6 +498,9 @@ impl Tab {
             limit: 1000,
             filter: String::new(),
             find: String::new(),
+            find_sql: String::new(),
+            replace_sql: String::new(),
+            find_sql_open: false,
             total: None,
             selected_rows: BTreeSet::new(),
             mutation: false,

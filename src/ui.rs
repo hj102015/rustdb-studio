@@ -1861,6 +1861,45 @@ fn tab_toolbar(
         });
 }
 
+/// 在文本里查找所有匹配位置，ASCII 字母不区分大小写。
+fn find_matches(haystack: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index + pat.len() <= hay.len() {
+        if haystack.is_char_boundary(index)
+            && hay[index..index + pat.len()].eq_ignore_ascii_case(pat)
+        {
+            out.push(index);
+            index += pat.len();
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+/// 把全部匹配替换成新文本。
+fn replace_all_matches(text: &str, needle: &str, replacement: &str) -> String {
+    let matches = find_matches(text, needle);
+    if matches.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for at in matches {
+        out.push_str(&text[last..at]);
+        out.push_str(replacement);
+        last = at + needle.len();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 fn editor(
     ui: &mut Ui<'_>,
     tab: &mut Tab,
@@ -1907,6 +1946,25 @@ fn editor(
         }
     }
 
+    // 编辑器内查找替换：Ctrl+F 打开，Esc 关闭。
+    let mut focus_find = false;
+    if ui.shortcut_pressed(Shortcut::command('f')) {
+        tab.find_sql_open = true;
+        focus_find = true;
+    }
+    if ui.shortcut_pressed(Shortcut::command('h')) {
+        tab.find_sql_open = true;
+        focus_find = true;
+    }
+    if tab.find_sql_open && ui.take_key(Key::Escape) {
+        tab.find_sql_open = false;
+    }
+    let match_count = find_matches(&tab.sql, &tab.find_sql).len();
+    let mut find_prev = false;
+    let mut find_next = false;
+    let mut replace_one = false;
+    let mut replace_all = false;
+
     let placeholder = "在这里输入 SQL，Ctrl+Enter 执行；输入关键字、表名或字段名会有提示";
     let input = ui
         .container(
@@ -1918,6 +1976,83 @@ fn editor(
                 .py(6),
         )
         .children(|ui| {
+            if tab.find_sql_open {
+                ui.container(Style::row().w_fill().pb(4).gap(6).items_center())
+                    .children(|ui| {
+                        ui.container(Style::row().w(190)).children(|ui| {
+                            let response = ui
+                                .text_input(&mut tab.find_sql)
+                                .placeholder("查找")
+                                .small()
+                                .w_fill()
+                                .response();
+                            if focus_find {
+                                ui.focus(&response);
+                            }
+                        });
+                        ui.container(Style::row().w(160)).children(|ui| {
+                            ui.text_input(&mut tab.replace_sql)
+                                .placeholder("替换为")
+                                .small()
+                                .w_fill();
+                        });
+                        if ui
+                            .button("")
+                            .icon(IconName::ChevronUp)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("上一个")
+                            .disabled(match_count == 0)
+                            .clicked()
+                        {
+                            find_prev = true;
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::ChevronDown)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("下一个")
+                            .disabled(match_count == 0)
+                            .clicked()
+                        {
+                            find_next = true;
+                        }
+                        ui.text(format!("{match_count} 处")).text_sm().muted();
+                        if ui
+                            .button("替换")
+                            .small()
+                            .outline()
+                            .disabled(match_count == 0)
+                            .clicked()
+                        {
+                            replace_one = true;
+                        }
+                        if ui
+                            .button("全部替换")
+                            .small()
+                            .outline()
+                            .disabled(match_count == 0)
+                            .clicked()
+                        {
+                            replace_all = true;
+                        }
+                        ui.spacer();
+                        if ui
+                            .button("")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("关闭查找")
+                            .clicked()
+                        {
+                            tab.find_sql_open = false;
+                        }
+                    });
+            }
             ui.text_input(&mut tab.sql)
                 .multiline(12)
                 .mono()
@@ -1926,6 +2061,65 @@ fn editor(
                 .placeholder(placeholder)
                 .response()
         });
+
+    if tab.find_sql_open {
+        let matches = find_matches(&tab.sql, &tab.find_sql);
+        let needle_len = tab.find_sql.len();
+        let ordered = ui
+            .text_selection(&input)
+            .map(|selection| {
+                (
+                    selection.caret.min(selection.anchor),
+                    selection.caret.max(selection.anchor),
+                )
+            });
+        let current = ordered.and_then(|(start, end)| {
+            matches
+                .iter()
+                .position(|&at| at == start && at + needle_len == end)
+        });
+        if replace_all && !matches.is_empty() {
+            let replaced = replace_all_matches(&tab.sql, &tab.find_sql, &tab.replace_sql);
+            if replaced != tab.sql {
+                ui.replace_text(&input, 0..tab.sql.len(), &replaced);
+                ui.select_text(&input, 0..0);
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+            *completion = None;
+            return;
+        }
+        if replace_one && let Some(index) = current {
+            let at = matches[index];
+            ui.replace_text(&input, at..at + needle_len, &tab.replace_sql);
+            let caret = at + tab.replace_sql.len();
+            ui.select_text(&input, caret..caret);
+            ui.request_repaint_after(Duration::from_millis(16));
+            *completion = None;
+            return;
+        }
+        if (find_prev || find_next || replace_one) && !matches.is_empty() {
+            let caret = ordered.map_or(0, |(_, end)| end);
+            let index = if find_prev {
+                current.map_or(matches.len() - 1, |index| {
+                    if index == 0 {
+                        matches.len() - 1
+                    } else {
+                        index - 1
+                    }
+                })
+            } else {
+                current.map_or_else(
+                    || matches.iter().position(|&at| at >= caret).unwrap_or(0),
+                    |index| (index + 1) % matches.len(),
+                )
+            };
+            let at = matches[index];
+            ui.select_text(&input, at..at + needle_len);
+            ui.request_repaint_after(Duration::from_millis(16));
+            *completion = None;
+            return;
+        }
+    }
 
     // Ctrl+Shift+F：格式化选区；没有选区时格式化整段。
     if ui.shortcut_pressed(Shortcut::command('f').shift())
@@ -4976,4 +5170,24 @@ fn shorten(text: &str, max: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::{find_matches, replace_all_matches};
+
+    #[test]
+    fn finds_ascii_case_insensitively() {
+        assert_eq!(find_matches("Select a, select b", "select"), vec![0, 10]);
+        assert!(find_matches("中文 Select", "select").len() == 1);
+    }
+
+    #[test]
+    fn replaces_every_match() {
+        assert_eq!(
+            replace_all_matches("select a, select b", "select", "SELECT"),
+            "SELECT a, SELECT b"
+        );
+        assert_eq!(replace_all_matches("abc", "x", "y"), "abc");
+    }
 }
