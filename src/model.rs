@@ -365,6 +365,17 @@ pub struct IndexDialog {
     pub error: Option<String>,
 }
 
+/// 结果集某一行的完整内容。
+#[derive(Clone, Debug)]
+pub struct RowDetail {
+    /// 结果集里的真实行号。
+    pub row: usize,
+    pub columns: Vec<String>,
+    pub values: Vec<Option<String>>,
+    /// 复制整行时用的 TSV 文本。
+    pub tsv: String,
+}
+
 /// 一次查询的结果。所有值都以文本保存，NULL 记作 `None`。
 #[derive(Clone, Debug, Default)]
 pub struct QueryResult {
@@ -833,6 +844,10 @@ pub enum Action {
     RunSql(u64, String),
     /// 中断标签页正在执行的语句。
     CancelTab(u64),
+    /// 格式化查询标签页里的 SQL。
+    FormatSql(u64),
+    /// 查看结果集某一行的完整内容。
+    ShowRowDetail(u64, usize),
     RefreshTab(u64),
     ExportTab(u64),
     GenerateSelect(u64, String, String),

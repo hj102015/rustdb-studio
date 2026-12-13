@@ -144,6 +144,8 @@ pub struct Studio {
     pub rename: Option<RenameTable>,
     /// 索引与外键对话框。
     pub index_dialog: Option<IndexDialog>,
+    /// 结果集行详情对话框。
+    pub row_detail: Option<RowDetail>,
     /// 新建 / 重命名目录的对话框。
     pub group_edit: Option<GroupDraft>,
     pub ddl: Option<DdlView>,
@@ -279,6 +281,7 @@ impl Studio {
             column_editor: None,
             rename: None,
             index_dialog: None,
+            row_detail: None,
             group_edit: None,
             ddl: None,
             pending_dialog: None,
@@ -3266,6 +3269,49 @@ impl Studio {
             Action::RunTab(id) => self.run_tab(id),
             Action::RunSql(id, sql) => self.run_tab_selection(id, sql),
             Action::CancelTab(id) => self.cancel_tab(id),
+            Action::FormatSql(id) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    if tab.sql.trim().is_empty() {
+                        self.status = String::from("没有可格式化的 SQL");
+                    } else {
+                        tab.sql = format_sql(&tab.sql);
+                        self.status = String::from("SQL 已格式化");
+                    }
+                }
+            }
+            Action::ShowRowDetail(tab_id, row) => {
+                let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+                    return;
+                };
+                let Some(result) = tab.result.as_ref() else {
+                    return;
+                };
+                let Some(values) = result.rows.get(row).cloned() else {
+                    return;
+                };
+                let header = result
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                let line = values
+                    .iter()
+                    .map(|value| value.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                self.row_detail = Some(RowDetail {
+                    row,
+                    columns: result
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
+                    values,
+                    tsv: format!("{header}\n{line}"),
+                });
+                ui.open_dialog("row-detail");
+            }
             Action::RefreshTab(id) => {
                 self.run_tab(id);
             }
@@ -3762,6 +3808,278 @@ impl App for Studio {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui::render(self, ui);
     }
+}
+
+/// SQL 词法片段，格式化时只关心这几类。
+#[derive(Clone, Debug, PartialEq)]
+enum SqlToken {
+    Word(String),
+    Literal(String),
+    Comment(String),
+    Punct(char),
+    Op(String),
+}
+
+/// 把 SQL 拆成单词、字符串、注释和符号，空白全部丢弃。
+fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if ch == '-' && chars.get(index + 1) == Some(&'-') || ch == '#' {
+            let start = index;
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            tokens.push(SqlToken::Comment(chars[start..index].iter().collect()));
+            continue;
+        }
+        if ch == '/' && chars.get(index + 1) == Some(&'*') {
+            let start = index;
+            index += 2;
+            while index < chars.len() {
+                if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+            tokens.push(SqlToken::Comment(chars[start..index].iter().collect()));
+            continue;
+        }
+        if matches!(ch, '\'' | '"' | '`' | '[') {
+            let close = if ch == '[' { ']' } else { ch };
+            let start = index;
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == close {
+                    if chars.get(index + 1) == Some(&close) {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                if ch != '[' && chars[index] == '\\' && index + 1 < chars.len() {
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+            }
+            tokens.push(SqlToken::Literal(chars[start..index].iter().collect()));
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_alphanumeric() || chars[index] == '_' || chars[index] == '$')
+            {
+                index += 1;
+            }
+            tokens.push(SqlToken::Word(chars[start..index].iter().collect()));
+            continue;
+        }
+        if matches!(
+            ch,
+            '<' | '>' | '=' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '|' | '&' | '^'
+        ) {
+            let start = index;
+            while index < chars.len()
+                && matches!(
+                    chars[index],
+                    '<' | '>' | '=' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '|' | '&' | '^'
+                )
+            {
+                index += 1;
+            }
+            tokens.push(SqlToken::Op(chars[start..index].iter().collect()));
+            continue;
+        }
+        tokens.push(SqlToken::Punct(ch));
+        index += 1;
+    }
+    tokens
+}
+
+const SQL_CLAUSES: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION",
+    "EXCEPT", "INTERSECT", "RETURNING", "VALUES", "WITH", "INSERT", "UPDATE", "DELETE",
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "MERGE", "EXPLAIN", "SHOW", "DESCRIBE", "CALL",
+    "GRANT", "REVOKE", "SET",
+];
+
+const SQL_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "OFFSET", "UNION",
+    "ALL", "EXCEPT", "INTERSECT", "RETURNING", "VALUES", "WITH", "INSERT", "INTO", "UPDATE",
+    "DELETE", "CREATE", "ALTER", "DROP", "TRUNCATE", "MERGE", "EXPLAIN", "SHOW", "DESCRIBE",
+    "CALL", "GRANT", "REVOKE", "SET", "TABLE", "VIEW", "INDEX", "JOIN", "LEFT", "RIGHT",
+    "INNER", "FULL", "OUTER", "CROSS", "ON", "AS", "AND", "OR", "NOT", "NULL", "IS", "IN",
+    "EXISTS", "BETWEEN", "LIKE", "ILIKE", "CASE", "WHEN", "THEN", "ELSE", "END", "DISTINCT",
+    "ASC", "DESC", "TRUE", "FALSE", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "UNIQUE",
+    "DEFAULT", "CHECK", "CONSTRAINT", "ADD", "COLUMN", "RENAME", "TO", "OVER", "PARTITION",
+    "WINDOW", "USING", "NATURAL",
+];
+
+fn trim_space(out: &mut String) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+}
+
+fn push_space(out: &mut String) {
+    if let Some(last) = out.chars().last()
+        && !last.is_whitespace()
+        && !matches!(last, '(' | '.' | ':' | '@' | '?')
+    {
+        out.push(' ');
+    }
+}
+
+fn indent_newline(out: &mut String, level: usize) {
+    trim_space(out);
+    if out.is_empty() {
+        return;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
+/// 简单 SQL 美化：关键字大写、主要子句换行、SELECT 列表逐行。
+pub fn format_sql(sql: &str) -> String {
+    let tokens = tokenize_sql(sql);
+    let mut out = String::new();
+    let mut depth: i32 = 0;
+    let mut clause = String::new();
+    let mut prev_word: Option<String> = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let next_upper = tokens.get(index + 1).and_then(|token| match token {
+            SqlToken::Word(word) => Some(word.to_uppercase()),
+            _ => None,
+        });
+        match &tokens[index] {
+            SqlToken::Word(word) => {
+                let upper = word.to_uppercase();
+                let keyword = SQL_KEYWORDS.contains(&upper.as_str());
+                let qualifier = matches!(
+                    upper.as_str(),
+                    "LEFT" | "RIGHT" | "INNER" | "FULL" | "CROSS"
+                ) && matches!(next_upper.as_deref(), Some("JOIN") | Some("OUTER"));
+                let outer = upper == "OUTER"
+                    && matches!(prev_word.as_deref(), Some("LEFT" | "RIGHT" | "FULL"));
+                let join = upper == "JOIN"
+                    && matches!(
+                        prev_word.as_deref(),
+                        Some("LEFT" | "RIGHT" | "INNER" | "FULL" | "OUTER" | "CROSS")
+                    );
+                let list_clause = matches!(upper.as_str(), "GROUP" | "ORDER")
+                    && next_upper.as_deref() != Some("BY");
+                let start = depth == 0
+                    && !outer
+                    && !join
+                    && ((SQL_CLAUSES.contains(&upper.as_str()) && !list_clause) || qualifier);
+                if start {
+                    indent_newline(&mut out, 0);
+                    clause = upper.clone();
+                } else {
+                    push_space(&mut out);
+                }
+                if keyword {
+                    out.push_str(&upper);
+                } else {
+                    out.push_str(word);
+                }
+                prev_word = Some(upper);
+            }
+            SqlToken::Literal(text) => {
+                push_space(&mut out);
+                out.push_str(text);
+                prev_word = None;
+            }
+            SqlToken::Comment(text) => {
+                if text.starts_with("--") || text.starts_with('#') {
+                    push_space(&mut out);
+                    out.push_str(text);
+                    out.push('\n');
+                } else {
+                    push_space(&mut out);
+                    out.push_str(text);
+                    push_space(&mut out);
+                }
+                prev_word = None;
+            }
+            SqlToken::Op(op) => {
+                push_space(&mut out);
+                out.push_str(op);
+                push_space(&mut out);
+                prev_word = None;
+            }
+            SqlToken::Punct(ch) => match ch {
+                ',' => {
+                    trim_space(&mut out);
+                    out.push(',');
+                    if depth == 0 && matches!(clause.as_str(), "SELECT" | "GROUP" | "ORDER") {
+                        indent_newline(&mut out, 1);
+                    } else if tokens.get(index + 1) != Some(&SqlToken::Punct(')')) {
+                        out.push(' ');
+                    }
+                    prev_word = None;
+                }
+                '(' => {
+                    let spaced = matches!(
+                        prev_word.as_deref(),
+                        Some(
+                            "IN" | "VALUES" | "EXISTS" | "OVER" | "PARTITION" | "AS" | "NOT"
+                                | "AND" | "OR" | "ON" | "BY" | "FROM" | "WHERE" | "SELECT"
+                                | "RETURNING" | "SET"
+                        )
+                    );
+                    if spaced {
+                        push_space(&mut out);
+                    }
+                    out.push('(');
+                    depth += 1;
+                    prev_word = None;
+                }
+                ')' => {
+                    trim_space(&mut out);
+                    out.push(')');
+                    depth = (depth - 1).max(0);
+                    prev_word = None;
+                }
+                ';' => {
+                    trim_space(&mut out);
+                    out.push(';');
+                    clause.clear();
+                    depth = 0;
+                    if index + 1 < tokens.len() {
+                        out.push_str("\n\n");
+                    }
+                    prev_word = None;
+                }
+                '.' => {
+                    trim_space(&mut out);
+                    out.push('.');
+                    prev_word = None;
+                }
+                _ => {
+                    out.push(*ch);
+                    prev_word = None;
+                }
+            },
+        }
+        index += 1;
+    }
+    out.trim_end().to_string()
 }
 
 /// 连接配置里只存了密钥环标记时，从系统密钥环补齐密码。
@@ -4334,6 +4652,41 @@ fn json_cell_text(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Null => None,
         serde_json::Value::String(text) => Some(text.clone()),
         other => Some(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::format_sql;
+
+    #[test]
+    fn formats_clauses_and_keeps_literals() {
+        let out = format_sql(
+            "select id,name from users where name='a,b' and id>=1 order by id desc;",
+        );
+        assert_eq!(
+            out,
+            "SELECT id,\n  name\nFROM users\nWHERE name = 'a,b' AND id >= 1\nORDER BY id DESC;"
+        );
+    }
+
+    #[test]
+    fn keeps_comments_and_is_stable() {
+        let sql = "select 1 -- note\nfrom t";
+        let once = format_sql(sql);
+        assert!(once.contains("-- note"));
+        assert_eq!(format_sql(&once), once);
+    }
+
+    #[test]
+    fn formats_join_and_parentheses() {
+        let out = format_sql(
+            "select count(*) from a left outer join b on a.id=b.id where x in (1,2);",
+        );
+        assert_eq!(
+            out,
+            "SELECT count(*)\nFROM a\nLEFT OUTER JOIN b ON a.id = b.id\nWHERE x IN (1, 2);"
+        );
     }
 }
 

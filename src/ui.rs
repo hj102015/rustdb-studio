@@ -94,6 +94,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             column_editor,
             rename,
             index_dialog,
+            row_detail,
             group_edit,
             ddl,
             status,
@@ -173,6 +174,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
         add_column_dialog(ui, column_editor, &mut actions);
         rename_dialog(ui, rename, &mut actions);
         indexes_dialog(ui, index_dialog, connections, &mut actions);
+        row_detail_dialog(ui, row_detail, &mut actions);
         group_dialog(ui, group_edit, groups, &mut actions);
         copy_dialog(ui, copy, connections, &mut actions);
         sql_dialog(ui, sql_draft, sql_folders, &mut actions);
@@ -1546,6 +1548,17 @@ fn tab_toolbar(
                             actions.push(Action::CancelTab(id));
                         }
                     }
+                    if ui
+                        .button("")
+                        .icon(IconName::Format)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("格式化 SQL（Ctrl+Shift+F）")
+                        .clicked()
+                    {
+                        actions.push(Action::FormatSql(id));
+                    }
                     ui.text("上限").muted().text_sm();
                     ui.container(Style::row().w(92)).children(|ui| {
                         ui.select(
@@ -1827,6 +1840,31 @@ fn editor(
                 .placeholder(placeholder)
                 .response()
         });
+
+    // Ctrl+Shift+F：格式化选区；没有选区时格式化整段。
+    if ui.shortcut_pressed(Shortcut::command('f').shift())
+        && completion.as_ref().is_none_or(|state| state.items.is_empty())
+    {
+        let range = ui
+            .text_selection(&input)
+            .filter(|selection| selection.caret != selection.anchor)
+            .map(|selection| {
+                let start = selection.caret.min(selection.anchor).min(tab.sql.len());
+                let end = selection.caret.max(selection.anchor).min(tab.sql.len());
+                start..end
+            })
+            .unwrap_or(0..tab.sql.len());
+        let source = tab.sql[range.clone()].to_string();
+        let formatted = crate::app::format_sql(&source);
+        if formatted != source && !formatted.is_empty() {
+            let caret = range.start + formatted.len();
+            ui.replace_text(&input, range, &formatted);
+            ui.select_text(&input, caret..caret);
+            ui.request_repaint_after(Duration::from_millis(16));
+            *completion = None;
+            return;
+        }
+    }
 
     // 候选写回文本：走输入框自己的替换，光标跟上，并在下一帧补一次重绘。
     if let (Some(text), Some(state)) = (accept, completion.as_ref()) {
@@ -2461,6 +2499,8 @@ fn grid(
     if let Some(row) = activated {
         if is_table {
             actions.push(Action::BeginRowEdit(id, row_of(row)));
+        } else {
+            actions.push(Action::ShowRowDetail(id, row_of(row)));
         }
     }
     let first_selected = tab.selected_rows.iter().next().copied();
@@ -2500,6 +2540,16 @@ fn grid(
             }
         }
         ui.menu_separator();
+        if ui
+            .menu_item("查看行详情…")
+            .icon(IconName::Eye)
+            .disabled(first_selected.is_none())
+            .clicked()
+        {
+            if let Some(row) = first_selected {
+                actions.push(Action::ShowRowDetail(id, row));
+            }
+        }
         if ui
             .menu_item("行内编辑该行")
             .icon(IconName::Edit)
@@ -4253,6 +4303,76 @@ fn indexes_dialog(
     }
     if ui.dialog_dismissed("indexes") {
         *indexes = None;
+    }
+}
+
+fn row_detail_dialog(
+    ui: &mut Ui<'_>,
+    detail: &mut Option<RowDetail>,
+    actions: &mut Vec<Action>,
+) {
+    let Some(dialog) = detail.as_mut() else {
+        return;
+    };
+    let title = format!("行详情 · 第 {} 行", dialog.row + 1);
+    let description = format!("{} 列 · 双击结果行也可以打开", dialog.columns.len());
+    ui.sheet("row-detail")
+        .title(title)
+        .description(description)
+        .size(680)
+        .children(|ui| {
+            ui.column().w_fill().h_fill().gap(8).children(|ui| {
+                ui.scroll().w_fill().max_h(500).children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        for (index, name) in dialog.columns.iter().enumerate() {
+                            let value = dialog.values.get(index).cloned().flatten();
+                            ui.container(Style::column().w_fill().gap(3)).children(|ui| {
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.text(name).text_sm().muted();
+                                    ui.spacer();
+                                    if ui
+                                        .button("")
+                                        .icon(IconName::Copy)
+                                        .ghost()
+                                        .small()
+                                        .icon_only()
+                                        .tooltip("复制该值")
+                                        .disabled(value.is_none())
+                                        .clicked()
+                                        && let Some(text) = &value
+                                    {
+                                        actions.push(Action::CopyText(text.clone()));
+                                    }
+                                });
+                                let mut text = value.unwrap_or_else(|| String::from("NULL"));
+                                ui.text_input(&mut text)
+                                    .read_only()
+                                    .multiline(2)
+                                    .mono()
+                                    .w_fill();
+                            });
+                        }
+                    });
+                });
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if ui
+                        .button("复制整行（含表头）")
+                        .small()
+                        .outline()
+                        .icon(IconName::Copy)
+                        .clicked()
+                    {
+                        actions.push(Action::CopyText(dialog.tsv.clone()));
+                    }
+                    ui.spacer();
+                    if ui.button("关闭").outline().clicked() {
+                        ui.close_dialog("row-detail");
+                    }
+                });
+            });
+        });
+    if ui.dialog_dismissed("row-detail") {
+        *detail = None;
     }
 }
 
