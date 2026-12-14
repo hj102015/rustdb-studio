@@ -922,6 +922,10 @@ pub enum Action {
     CopyText(String),
     ToggleInspector,
     SetAppearance(Option<bool>),
+    /// 打开 / 关闭调试日志。
+    ToggleDebugLog,
+    /// 在文件管理器里打开日志所在目录。
+    OpenDebugLogDir,
     OpenHistory(usize),
     ToggleHistory,
     ClearHistory,

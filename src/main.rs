@@ -2,6 +2,7 @@
 
 mod app;
 mod db;
+mod logging;
 mod model;
 mod storage;
 mod ui;
@@ -11,6 +12,8 @@ fn main() -> Result<(), cpui::Error> {
     // 否则 MySQL / SQL Server 的 TLS 在运行时无法自动选择 provider。
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // 设置里打开调试日志后，后台线程 panic 也会写进日志。
+    logging::install_panic_hook();
     let mut options = cpui::Options::new("RustDB Studio")
         .size(1280, 800)
         .min_size(900, 560)

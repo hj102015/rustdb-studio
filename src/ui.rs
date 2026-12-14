@@ -92,6 +92,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
             sidebar_width,
             inspector_width,
             show_inspector,
+            debug_log,
             editor_height,
             dialog,
             groups,
@@ -137,6 +138,7 @@ pub fn render(app: &mut Studio, ui: &mut Ui<'_>) {
                 active_tab,
                 show_inspector,
                 appearance,
+                *debug_log,
                 &mut actions,
             );
             ui.separator();
@@ -280,6 +282,7 @@ fn title_bar(
     active_tab: &mut Option<u64>,
     show_inspector: &mut bool,
     appearance: &Appearance,
+    debug_log: bool,
     actions: &mut Vec<Action>,
 ) {
     let t = ui.theme();
@@ -434,6 +437,18 @@ fn title_bar(
                 }
                 if ui.menu_item("SQL 历史").clicked() {
                     actions.push(Action::ToggleHistory);
+                }
+                ui.menu_separator();
+                ui.menu_label("诊断");
+                if ui.menu_item("调试日志").checked(debug_log).clicked() {
+                    actions.push(Action::ToggleDebugLog);
+                }
+                if ui
+                    .menu_item("打开日志目录")
+                    .icon(IconName::Folder)
+                    .clicked()
+                {
+                    actions.push(Action::OpenDebugLogDir);
                 }
                 ui.menu_separator();
                 if ui.menu_item("导入连接…").clicked() {
@@ -813,6 +828,13 @@ fn connection_node(
                         schema_node(tree, conn, &schema, filter, actions);
                     }
                 }
+            } else if let Some(error) = conn.schemas_error.clone() {
+                tree.item(
+                    NodeKey::Schema(id, String::from("\u{1}error")),
+                    format!("加载失败：{error}"),
+                )
+                .icon(IconName::Alert)
+                .show();
             } else {
                 conn.request_schemas();
                 tree.item(NodeKey::Schema(id, String::from("\u{1}loading")), "加载中…")
@@ -3669,6 +3691,11 @@ fn connection_inspector(
                 .muted()
                 .text_sm();
         }
+    }
+    if let Some(error) = &conn.schemas_error {
+        ui.container(Style::default().h(8));
+        ui.alert(format_args!("库 / Schema 列表加载失败：{error}"))
+            .danger();
     }
     ui.container(Style::default().h(10));
     ui.row().gap(6).children(|ui| {

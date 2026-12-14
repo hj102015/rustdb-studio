@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use cpui::{App, Appearance, Ui, Waker};
 
 use crate::db::{self, Event, Request, Worker};
+use crate::logging;
 use crate::model::*;
 use crate::storage::{self, Settings};
 use crate::ui;
@@ -13,6 +14,11 @@ use crate::ui;
 const PROJECT_URL: &str = "https://github.com/hj102015/rustdb-studio";
 
 fn open_project_page() {
+    open_external(PROJECT_URL);
+}
+
+/// 用系统默认程序打开链接或目录。
+fn open_external(target: impl AsRef<std::ffi::OsStr>) {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(target_os = "windows") {
@@ -20,9 +26,7 @@ fn open_project_page() {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(program)
-        .arg(PROJECT_URL)
-        .spawn();
+    let _ = std::process::Command::new(program).arg(target).spawn();
 }
 
 /// 一条连接在界面侧的完整状态。
@@ -33,6 +37,8 @@ pub struct ConnState {
     pub schemas: Vec<String>,
     pub schemas_loaded: bool,
     pub schemas_loading: bool,
+    /// 最近一次读取库 / Schema 列表失败的原因，有值时不再自动重试。
+    pub schemas_error: Option<String>,
     pub tables: HashMap<String, Vec<TableEntry>>,
     pub loading_tables: HashSet<String>,
     pub columns: HashMap<(String, String), Vec<ColumnInfo>>,
@@ -51,6 +57,7 @@ impl ConnState {
             schemas: Vec::new(),
             schemas_loaded: false,
             schemas_loading: false,
+            schemas_error: None,
             tables: HashMap::new(),
             loading_tables: HashSet::new(),
             columns: HashMap::new(),
@@ -67,7 +74,11 @@ impl ConnState {
     }
 
     pub fn request_schemas(&mut self) {
-        if self.worker.is_some() && !self.schemas_loaded && !self.schemas_loading {
+        if self.worker.is_some()
+            && !self.schemas_loaded
+            && !self.schemas_loading
+            && self.schemas_error.is_none()
+        {
             self.schemas_loading = true;
             self.send(Request::LoadSchemas);
         }
@@ -101,6 +112,7 @@ impl ConnState {
         self.schemas.clear();
         self.schemas_loaded = false;
         self.schemas_loading = false;
+        self.schemas_error = None;
         self.tables.clear();
         self.loading_tables.clear();
         self.columns.clear();
@@ -132,6 +144,8 @@ pub struct Studio {
     pub sidebar_width: f32,
     pub inspector_width: f32,
     pub show_inspector: bool,
+    /// 记录调试日志，设置里切换。
+    pub debug_log: bool,
     pub editor_height: f32,
     pub dialog: ConnDialog,
     pub confirm: Option<Confirm>,
@@ -225,6 +239,11 @@ pub struct CopyJob {
 impl Studio {
     pub fn new() -> Studio {
         let settings = storage::load();
+        // 上次开着调试日志的话，启动就继续记录。
+        let debug_log = settings.debug_log;
+        if let Err(message) = logging::set_enabled(debug_log) {
+            eprintln!("{message}");
+        }
         let mut next_conn = 1;
         let mut connections = Vec::new();
         for cfg in settings.connections {
@@ -278,6 +297,7 @@ impl Studio {
             sidebar_width: 272.0,
             inspector_width: 296.0,
             show_inspector: settings.session.show_inspector.unwrap_or(true),
+            debug_log,
             editor_height: 260.0,
             dialog: ConnDialog {
                 editing: None,
@@ -376,6 +396,7 @@ impl Studio {
             groups: self.groups.clone(),
             sql_folders: self.sql_folders.clone(),
             sql_snippets: self.sql_snippets.clone(),
+            debug_log: self.debug_log,
             session: self.session_snapshot(),
         };
         if let Err(message) = storage::save(&settings) {
@@ -1171,7 +1192,6 @@ impl Studio {
                 self.ddl_queue.clear();
                 self.ddl_busy = false;
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
-                    conn.schemas_loading = false;
                     conn.loading_tables.clear();
                     conn.loading_columns.clear();
                 }
@@ -1201,7 +1221,16 @@ impl Studio {
                     conn.schemas = schemas;
                     conn.schemas_loaded = true;
                     conn.schemas_loading = false;
+                    conn.schemas_error = None;
                 }
+            }
+            Event::SchemasFailed { message } => {
+                if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
+                    conn.schemas.clear();
+                    conn.schemas_loading = false;
+                    conn.schemas_error = Some(message.clone());
+                }
+                self.status = format!("加载库 / Schema 列表失败：{message}");
             }
             Event::Tables { schema, tables } => {
                 if let Some(conn) = self.connections.iter_mut().find(|c| c.cfg.id == id) {
@@ -3983,6 +4012,31 @@ impl Studio {
                 ui.toast("已复制到剪贴板");
             }
             Action::ToggleInspector => self.show_inspector = !self.show_inspector,
+            Action::ToggleDebugLog => {
+                self.debug_log = !self.debug_log;
+                match logging::set_enabled(self.debug_log) {
+                    Ok(()) if self.debug_log => {
+                        self.status = format!("调试日志已开启：{}", logging::path().display());
+                    }
+                    Ok(()) => self.status = String::from("调试日志已关闭"),
+                    Err(message) => {
+                        self.debug_log = false;
+                        self.status = format!("开启调试日志失败：{message}");
+                    }
+                }
+                self.persist();
+            }
+            Action::OpenDebugLogDir => {
+                let dir = logging::path()
+                    .parent()
+                    .map(|path| path.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    self.status = format!("无法创建日志目录 {}：{error}", dir.display());
+                    return;
+                }
+                open_external(&dir);
+            }
             Action::SetAppearance(dark) => {
                 self.appearance = match dark {
                     Some(true) => Appearance::Dark,

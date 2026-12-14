@@ -21,6 +21,9 @@ pub struct Settings {
     /// SQL 库的片段。
     #[serde(default)]
     pub sql_snippets: Vec<SqlSnippet>,
+    /// 记录调试日志到配置目录下的 `debug.log`，默认关闭。
+    #[serde(default)]
+    pub debug_log: bool,
     /// 上次退出时的界面状态。
     #[serde(default)]
     pub session: Session,

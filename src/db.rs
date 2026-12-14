@@ -94,6 +94,10 @@ pub enum Event {
         message: String,
     },
     Schemas(Vec<String>),
+    /// 读取库 / Schema 列表失败，单独回传以便界面显示错误并停下重试。
+    SchemasFailed {
+        message: String,
+    },
     Tables {
         schema: String,
         tables: Vec<TableEntry>,
@@ -236,9 +240,25 @@ impl Worker {
         let cancel = Arc::new(Mutex::new(CancelHandle::None));
         let shared = Arc::clone(&cancel);
         std::thread::spawn(move || {
+            let target = if cfg.socket.trim().is_empty() {
+                format!("{}:{}", cfg.host, cfg.port)
+            } else {
+                cfg.socket.clone()
+            };
+            crate::logging::log(format!(
+                "开始连接 #{}：{} {} 库={} 用户={} SSL={:?} 只读={}",
+                cfg.id,
+                cfg.kind.label(),
+                target,
+                if cfg.database.is_empty() { "-" } else { &cfg.database },
+                if cfg.user.is_empty() { "-" } else { &cfg.user },
+                cfg.ssl_mode,
+                cfg.read_only
+            ));
             let mut engine = match Engine::connect(&cfg) {
                 Ok(engine) => engine,
                 Err(message) => {
+                    crate::logging::log(format!("连接 #{} 失败：{message}", cfg.id));
                     let _ = events.send(Event::Failed {
                         request: None,
                         message,
@@ -250,14 +270,21 @@ impl Worker {
             if let Ok(mut handle) = shared.lock() {
                 *handle = engine.cancel_handle();
             }
-            let info = engine.info().unwrap_or_default();
+            let info = match engine.info() {
+                Ok(info) => info,
+                Err(message) => {
+                    crate::logging::log(format!("连接 #{} 读取版本失败：{message}", cfg.id));
+                    String::new()
+                }
+            };
+            crate::logging::log(format!("连接 #{} 成功，服务端版本：{info}", cfg.id));
             let _ = events.send(Event::Connected { info });
             waker.wake();
             while let Ok(request) = requests.recv() {
                 let event = match request {
                     Request::LoadSchemas => match engine.schemas() {
                         Ok(schemas) => Some(Event::Schemas(schemas)),
-                        Err(message) => Some(Event::Notice { message }),
+                        Err(message) => Some(Event::SchemasFailed { message }),
                     },
                     Request::LoadTables { schema } => match engine.tables(&schema) {
                         Ok(tables) => Some(Event::Tables { schema, tables }),
@@ -423,6 +450,7 @@ impl Worker {
                     waker.wake();
                 }
             }
+            crate::logging::log(format!("连接 #{} 线程结束", cfg.id));
         });
         Worker { tx, rx, cancel }
     }
@@ -747,10 +775,13 @@ impl Engine {
         match self {
             Engine::Sqlite(_) => Ok(vec![String::from("main")]),
             Engine::Postgres(_) => {
+                // 直接用 pg_namespace，GaussDB / openGauss 等兼容库里
+                // information_schema.schemata 未必可用，而系统表一定存在。
                 let result = self.query(
-                    "SELECT schema_name FROM information_schema.schemata \
-                     WHERE schema_name <> 'information_schema' AND schema_name NOT LIKE 'pg_%' \
-                     ORDER BY schema_name",
+                    "SELECT n.nspname FROM pg_catalog.pg_namespace n \
+                     WHERE n.nspname <> 'information_schema' \
+                       AND n.nspname NOT LIKE 'pg\\_%' \
+                     ORDER BY n.nspname",
                     1000,
                 )?;
                 Ok(collect_column(&result, 0))
@@ -1385,14 +1416,33 @@ impl Engine {
 
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
         let max_rows = max_rows.max(1);
-        match self {
+        let logging = crate::logging::enabled();
+        if logging {
+            // 先记一条「开始」，语句卡住时日志里就只剩这一条，便于判断是服务端没响应。
+            crate::logging::log(format!("SQL 开始：{}", crate::logging::brief(sql)));
+        }
+        let started = Instant::now();
+        let result = match self {
             Engine::Sqlite(conn) => sqlite_query(conn, sql, max_rows),
             Engine::DuckDb(conn) => duckdb_query(conn, sql, max_rows),
             Engine::Postgres(client) => postgres_query(client, sql, max_rows),
             Engine::MySql(conn) => mysql_query(conn, sql, max_rows),
             Engine::SqlServer(engine) => engine.query(sql, max_rows),
             Engine::ClickHouse(engine) => engine.query(sql, max_rows),
+        };
+        if logging {
+            let elapsed = started.elapsed().as_millis();
+            match &result {
+                Ok(output) => crate::logging::log(format!(
+                    "SQL 完成 {elapsed} ms，{} 行",
+                    output.rows.len()
+                )),
+                Err(message) => {
+                    crate::logging::log(format!("SQL 失败 {elapsed} ms：{message}"));
+                }
+            }
         }
+        result
     }
 
     /// 开始、提交或回滚事务。后续请求走同一条连接，天然在事务内执行。
